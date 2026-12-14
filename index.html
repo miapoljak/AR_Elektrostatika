@@ -47,7 +47,7 @@ const RING_OUTER_RADIUS_MM = 34;
 // Polozaj sredisca glede na marker
 const OFFSET_X_MM = 70;
 const OFFSET_Y_MM = 70;
-const OFFSET_Z_MM = 0;
+// Homografija velja za ravnino markerja (Z = 0).
   // =========================================================
 
   const stage=document.getElementById('cameraStage');
@@ -118,42 +118,94 @@ const OFFSET_Z_MM = 0;
     arrow(o,project(pose,0,0,AXIS_LENGTH_MM,ox,oy,scale),'#489eff');
     ctx.beginPath();ctx.arc(o.x,o.y,4,0,Math.PI*2);ctx.fillStyle='white';ctx.fill();
   }
-  function drawCircle(pose, radius, ox, oy, scale, color) {
+  // Homografija: projekcija geometrije v ravnini papirja.
+  // 3D poza določa orientacijo vogalov, ne velikosti ali perspektive kroga.
+  function createPlaneProjection(marker, pose, ox, oy, scale) {
+    if (!marker || !marker.vertex || marker.vertex.length < 4) return null;
+    const size = MARKER_WIDTHS_MM[marker.idMatrix] ?? DEFAULT_MARKER_WIDTH_MM;
+    const half = size / 2;
+    const vertices = Array.from(marker.vertex).slice(0, 4).map(v => ({
+      x: ox + Number(v[0] ?? v.x) * scale,
+      y: oy + Number(v[1] ?? v.y) * scale
+    }));
+    if (vertices.some(p => !Number.isFinite(p.x) || !Number.isFinite(p.y))) return null;
+
+    // Referenčni vrstni red: zgoraj levo, zgoraj desno,
+    // spodaj desno, spodaj levo v koordinatnem sistemu markerja.
+    const reference = [[-half, half], [half, half], [half, -half], [-half, -half]]
+      .map(([x, y]) => project(pose, x, y, 0, ox, oy, scale));
+    if (reference.some(p => !p)) return null;
+
+    // Izberemo orientacijo dejanskih zaznanih vogalov. Upoštevamo
+    // vse ciklične premike in oba vrstna reda, tudi pri zasuku kamere.
+    let corners = null;
+    let bestError = Infinity;
+    for (const step of [1, -1]) {
+      for (let start = 0; start < 4; start++) {
+        const candidate = Array.from({length: 4}, (_, i) =>
+          vertices[(start + step * i + 4) % 4]);
+        const error = candidate.reduce((sum, p, i) =>
+          sum + (p.x - reference[i].x) ** 2 + (p.y - reference[i].y) ** 2, 0);
+        if (error < bestError) {
+          bestError = error;
+          corners = candidate;
+        }
+      }
+    }
+    if (!corners) return null;
+    const [a, b, c, d] = corners;
+    const dx1 = b.x - c.x, dx2 = d.x - c.x;
+    const dy1 = b.y - c.y, dy2 = d.y - c.y;
+    const dx3 = a.x - b.x + c.x - d.x;
+    const dy3 = a.y - b.y + c.y - d.y;
+    const det = dx1 * dy2 - dx2 * dy1;
+    if (!Number.isFinite(det) || Math.abs(det) < 1e-6) return null;
+    const g = (dx3 * dy2 - dx2 * dy3) / det;
+    const h = (dx1 * dy3 - dx3 * dy1) / det;
+
+    return function(x, y) {
+      const u = 0.5 + x / size;
+      const v = 0.5 - y / size;
+      const w = g * u + h * v + 1;
+      if (!Number.isFinite(w) || w <= 1e-6) return null;
+      const px = ((b.x - a.x + g * b.x) * u + (d.x - a.x + h * d.x) * v + a.x) / w;
+      const py = ((b.y - a.y + g * b.y) * u + (d.y - a.y + h * d.y) * v + a.y) / w;
+      if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
+      return {x: px, y: py};
+    };
+  }
+
+  function drawCircle(planeProject, radius, color) {
     const points = [];
     const segments = 120;
-
     for (let i = 0; i < segments; i++) {
-        const angle = 2 * Math.PI * i / segments;
-
-        const x = OFFSET_X_MM + radius * Math.cos(angle);
-        const y = OFFSET_Y_MM + radius * Math.sin(angle);
-        const z = OFFSET_Z_MM;
-
-        const p = project(pose, x, y, z, ox, oy, scale);
-
-        if (!p) return;
-        points.push(p);
+      const angle = 2 * Math.PI * i / segments;
+      const x = OFFSET_X_MM + radius * Math.cos(angle);
+      const y = OFFSET_Y_MM + radius * Math.sin(angle);
+      const p = planeProject(x, y);
+      if (!p) return;
+      points.push(p);
     }
-
+    ctx.save();
     ctx.beginPath();
     ctx.strokeStyle = color;
     ctx.lineWidth = 2;
-
     ctx.moveTo(points[0].x, points[0].y);
-
     for (let i = 1; i < points.length; i++) {
-        ctx.lineTo(points[i].x, points[i].y);
+      ctx.lineTo(points[i].x, points[i].y);
     }
-
     ctx.closePath();
     ctx.stroke();
-}
+    ctx.restore();
+  }
 
-function drawElectrodes(pose, ox, oy, scale) {
-    drawCircle(pose, INNER_RADIUS_MM, ox, oy, scale, '#ff4444');
-    drawCircle(pose, OUTER_RADIUS_MM, ox, oy, scale, '#00d9ff');
-    drawCircle(pose, RING_OUTER_RADIUS_MM, ox, oy, scale, '#00d9ff');
-}
+  function drawElectrodes(marker, pose, ox, oy, scale) {
+    const planeProject = createPlaneProjection(marker, pose, ox, oy, scale);
+    if (!planeProject) return;
+    drawCircle(planeProject, INNER_RADIUS_MM, '#ff4444');
+    drawCircle(planeProject, OUTER_RADIUS_MM, '#00d9ff');
+    drawCircle(planeProject, RING_OUTER_RADIUS_MM, '#00d9ff');
+  }
   function drawOutline(marker,ox,oy,scale){
     const vertices=marker.vertex;
     if(!vertices||vertices.length<4)return;
@@ -199,15 +251,16 @@ function drawElectrodes(pose, ox, oy, scale) {
       }catch(err){detectorReady=false;showError('Zaznavanje ni uspelo: '+err.message);}
     }
     const markerScale=viewWidth/detectCanvas.width;
-    for(const marker of currentMarkers)drawOutline(marker,ox,oy,markerScale);
-for (const item of markerPoses) {
-
-    drawAxes(item.pose, ox, oy, markerScale);
-
-    if (item.id === 8) {
-        drawElectrodes(item.pose, ox, oy, markerScale);
+    for (const marker of currentMarkers) {
+      drawOutline(marker, ox, oy, markerScale);
     }
-}   
+    for (const item of markerPoses) {
+      drawAxes(item.pose, ox, oy, markerScale);
+      if (item.id === 8) {
+        const marker = currentMarkers.find(m => m.idMatrix === item.id);
+        if (marker) drawElectrodes(marker, item.pose, ox, oy, markerScale);
+      }
+    }
     if(!detectorError&&timestamp-lastUIAt>150){
       lastUIAt=timestamp;
       const ids=[...new Set(markerPoses.map(m=>m.id))];
