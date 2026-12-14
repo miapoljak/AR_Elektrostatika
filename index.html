@@ -35,9 +35,19 @@ footer{flex:none;padding:10px 12px;background:#1b2431}button{border:1px solid #9
   'use strict';
   // ====== NASTAVITVE, KI JIH LAHKO SODELAVKA SPREMENI ======
   // Širina markerja v mm je ključna za pravilno fizično merilo poze.
-  const MARKER_WIDTHS_MM = {5:35, 6:40};
-  const DEFAULT_MARKER_WIDTH_MM = 40; // za ostale ARToolKit 3×3 ID-je
-  const AXIS_LENGTH_MM = 25; // dolžina testnih osi v mm
+const MARKER_WIDTHS_MM = {5:35, 6:40, 8:50};
+const DEFAULT_MARKER_WIDTH_MM = 40;
+const AXIS_LENGTH_MM = 25;
+
+// Koncentricne elektrode - marker ID 8
+const INNER_RADIUS_MM = 10;
+const OUTER_RADIUS_MM = 30;
+const RING_OUTER_RADIUS_MM = 34;
+
+// Polozaj sredisca glede na marker
+const OFFSET_X_MM = 70;
+const OFFSET_Y_MM = 70;
+const OFFSET_Z_MM = 0;
   // =========================================================
 
   const stage=document.getElementById('cameraStage');
@@ -108,6 +118,42 @@ footer{flex:none;padding:10px 12px;background:#1b2431}button{border:1px solid #9
     arrow(o,project(pose,0,0,AXIS_LENGTH_MM,ox,oy,scale),'#489eff');
     ctx.beginPath();ctx.arc(o.x,o.y,4,0,Math.PI*2);ctx.fillStyle='white';ctx.fill();
   }
+  function drawCircle(pose, radius, ox, oy, scale, color) {
+    const points = [];
+    const segments = 120;
+
+    for (let i = 0; i < segments; i++) {
+        const angle = 2 * Math.PI * i / segments;
+
+        const x = OFFSET_X_MM + radius * Math.cos(angle);
+        const y = OFFSET_Y_MM + radius * Math.sin(angle);
+        const z = OFFSET_Z_MM;
+
+        const p = project(pose, x, y, z, ox, oy, scale);
+
+        if (!p) return;
+        points.push(p);
+    }
+
+    ctx.beginPath();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+
+    ctx.moveTo(points[0].x, points[0].y);
+
+    for (let i = 1; i < points.length; i++) {
+        ctx.lineTo(points[i].x, points[i].y);
+    }
+
+    ctx.closePath();
+    ctx.stroke();
+}
+
+function drawElectrodes(pose, ox, oy, scale) {
+    drawCircle(pose, INNER_RADIUS_MM, ox, oy, scale, '#ff4444');
+    drawCircle(pose, OUTER_RADIUS_MM, ox, oy, scale, '#00d9ff');
+    drawCircle(pose, RING_OUTER_RADIUS_MM, ox, oy, scale, '#00d9ff');
+}
   function drawOutline(marker,ox,oy,scale){
     const vertices=marker.vertex;
     if(!vertices||vertices.length<4)return;
@@ -154,7 +200,14 @@ footer{flex:none;padding:10px 12px;background:#1b2431}button{border:1px solid #9
     }
     const markerScale=viewWidth/detectCanvas.width;
     for(const marker of currentMarkers)drawOutline(marker,ox,oy,markerScale);
-    for(const item of markerPoses)drawAxes(item.pose,ox,oy,markerScale);
+for (const item of markerPoses) {
+
+    drawAxes(item.pose, ox, oy, markerScale);
+
+    if (item.id === 8) {
+        drawElectrodes(item.pose, ox, oy, markerScale);
+    }
+}   
     if(!detectorError&&timestamp-lastUIAt>150){
       lastUIAt=timestamp;
       const ids=[...new Set(markerPoses.map(m=>m.id))];
