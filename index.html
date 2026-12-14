@@ -38,6 +38,8 @@ footer{flex:none;padding:10px 12px;background:#1b2431}button{border:1px solid #9
 const MARKER_WIDTHS_MM = {5:35, 6:40, 8:50};
 const DEFAULT_MARKER_WIDTH_MM = 40;
 const AXIS_LENGTH_MM = 25;
+// Največ 30 zaznav na sekundo; slika in AR prikaz sta iz istega okvirja.
+const DETECTION_INTERVAL_MS = 33;
 
 // Koncentricne elektrode - marker ID 8
 const INNER_RADIUS_MM = 10;
@@ -110,7 +112,8 @@ const FIELD_LINES_MM = [
   let stream=null,controller=null,cameraParam=null,frameId=0;
   let width=0,height=0,cameraReady=false,detectorReady=false,detectorError=false;
   let currentMarkers=[], markerPoses=[], projection=null;
-  let lastDetectionAt=0,lastUIAt=0,processedFrames=0,runId=0;
+  let lastDetectionAt=-Infinity,processedFrames=0,runId=0;
+  let hasTrackedFrame=false, lastVideoTime=-1;
   const mat12=new Float32Array(12),mat16=new Float32Array(16);
 
   // Enako dimenzioniranje kot pri preizkušeni canvas osnovi.
@@ -333,18 +336,34 @@ const FIELD_LINES_MM = [
     centerMessage.textContent='Napaka pri zagonu';centerMessage.hidden=false;
     console.error(message);
   }
+  function updateTrackingStatus(){
+    if(detectorError)return;
+    const ids=[...new Set(markerPoses.map(m=>m.id))];
+    const found=ids.length>0;
+    diagnostics.classList.toggle('good',found);
+    resultEl.textContent=!detectorReady?'Čakam detektor …':found?'✓ Marker zaznan':'Čakam na marker';
+    idState.textContent='Videni ID-ji: '+(found?ids.join(', '):'—');
+    detectorState.textContent=detectorReady?'Detektor: pripravljen · slik: '+processedFrames:'Detektor: inicializacija …';
+    hint.textContent=found?'Rdeča = X, zelena = Y, modra = Z (osi markerja).':'Pokaži ARToolKit barcode 3×3 marker v kamero.';
+    centerMessage.hidden=true;
+  }
   function render(timestamp){
     frameId=requestAnimationFrame(render);
     ctx.fillStyle='#000';ctx.fillRect(0,0,width,height);
     if(!cameraReady||video.readyState<HTMLMediaElement.HAVE_CURRENT_DATA||!width||!height)return;
     const vw=video.videoWidth,vh=video.videoHeight;
-    // contain, brez crop/zooma; identična orientacija kamere in detektorja.
-    const displayScale=Math.min(width/vw,height/vh);
-    const viewWidth=vw*displayScale,viewHeight=vh*displayScale;
-    const ox=(width-viewWidth)/2,oy=(height-viewHeight)/2;
-    ctx.drawImage(video,ox,oy,viewWidth,viewHeight);
-    if(detectorReady&&timestamp-lastDetectionAt>=110){
+    if(!vw||!vh)return;
+    // Pred zagonom detektorja še vedno prikazujemo živo sliko kamere.
+    if(!detectorReady){
+      const s=Math.min(width/vw,height/vh);
+      ctx.drawImage(video,(width-vw*s)/2,(height-vh*s)/2,vw*s,vh*s);
+      return;
+    }
+    // Zaznavanje in prikaz uporabljata isti zamrznjeni okvir kamere.
+    // Med dvema zaznavama ne prikazujemo nove slike s starimi AR koordinatami.
+    if(!hasTrackedFrame||(timestamp-lastDetectionAt>=DETECTION_INTERVAL_MS&&video.currentTime!==lastVideoTime)){
       lastDetectionAt=timestamp;
+      lastVideoTime=video.currentTime;
       try{
         detectCtx.drawImage(video,0,0,detectCanvas.width,detectCanvas.height);
         currentMarkers=[];markerPoses=[];
@@ -359,9 +378,23 @@ const FIELD_LINES_MM = [
           controller.transMatToGLMat(mat12,mat16);
           markerPoses.push({id,pose:new Float32Array(mat16)});
         }
-      }catch(err){detectorReady=false;showError('Zaznavanje ni uspelo: '+err.message);}
+        hasTrackedFrame=true;
+        updateTrackingStatus();
+      }catch(err){
+        detectorReady=false;hasTrackedFrame=false;
+        currentMarkers=[];markerPoses=[];
+        showError('Zaznavanje ni uspelo: '+err.message);
+        const s=Math.min(width/vw,height/vh);
+        ctx.drawImage(video,(width-vw*s)/2,(height-vh*s)/2,vw*s,vh*s);
+        return;
+      }
     }
-    const markerScale=viewWidth/detectCanvas.width;
+    if(!hasTrackedFrame)return;
+    const markerScale=Math.min(width/detectCanvas.width,height/detectCanvas.height);
+    const viewWidth=detectCanvas.width*markerScale,viewHeight=detectCanvas.height*markerScale;
+    const ox=(width-viewWidth)/2,oy=(height-viewHeight)/2;
+    // Isti okvir, ki ga je analiziral ARToolKit, brez časovnega zamika.
+    ctx.drawImage(detectCanvas,ox,oy,viewWidth,viewHeight);
     for (const marker of currentMarkers) {
       drawOutline(marker, ox, oy, markerScale);
     }
@@ -371,17 +404,6 @@ const FIELD_LINES_MM = [
         const marker = currentMarkers.find(m => m.idMatrix === item.id);
         if (marker) drawElectrodes(marker, item.pose, ox, oy, markerScale);
       }
-    }
-    if(!detectorError&&timestamp-lastUIAt>150){
-      lastUIAt=timestamp;
-      const ids=[...new Set(markerPoses.map(m=>m.id))];
-      const found=ids.length>0;
-      diagnostics.classList.toggle('good',found);
-      resultEl.textContent=!detectorReady?'Čakam detektor …':found?'✓ Marker zaznan':'Čakam na marker';
-      idState.textContent='Videni ID-ji: '+(found?ids.join(', '):'—');
-      detectorState.textContent=detectorReady?'Detektor: pripravljen · slik: '+processedFrames:'Detektor: inicializacija …';
-      hint.textContent=found?'Rdeča = X, zelena = Y, modra = Z (osi markerja).':'Pokaži ARToolKit barcode 3×3 marker v kamero.';
-      centerMessage.hidden=true;
     }
   }
   function loadARToolkit(){
@@ -436,7 +458,8 @@ const FIELD_LINES_MM = [
     stream=null;cameraReady=false;detectorReady=false;detectorError=false;
     if(controller){try{controller.dispose();}catch(_){ }controller=null;}
     if(cameraParam){try{cameraParam.dispose();}catch(_){ }cameraParam=null;}
-    projection=null;currentMarkers=[];markerPoses=[];processedFrames=0;lastDetectionAt=0;lastUIAt=0;
+    projection=null;currentMarkers=[];markerPoses=[];processedFrames=0;
+    lastDetectionAt=-Infinity;hasTrackedFrame=false;lastVideoTime=-1;
     diagnostics.classList.remove('error','good');
     resultEl.textContent='Zaganjam kamero …';cameraState.textContent='Kamera: čakam';
     detectorState.textContent='Detektor: čakam';idState.textContent='Videni ID-ji: —';
