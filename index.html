@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="sl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#10141c">
+<title>AR osnova – kamera in tracking markerjev</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;height:100%}body{font:15px/1.35 system-ui,-apple-system,sans-serif;color:#fff;background:#10141c}
+#app{display:flex;flex-direction:column;height:100%;min-height:0}header{flex:none;padding:11px 14px;background:#1b2431;border-bottom:1px solid #344052}h1{font-size:18px;margin:0}.stage{position:relative;flex:1;min-height:0;overflow:hidden;background:#000}.stage>canvas{display:block;width:100%;height:100%}.stage>video{display:none}
+#centerMessage{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);padding:10px 17px;background:rgba(3,14,22,.86);border:1px solid #7190a8;border-radius:10px;text-align:center;pointer-events:none}#centerMessage[hidden]{display:none}
+.diagnostics{position:absolute;bottom:12px;left:12px;right:12px;padding:10px 12px;border:1px solid #4a5a72;border-radius:11px;background:rgba(12,18,26,.84);font-size:13px;display:grid;gap:3px}.diagnostics.good{border-color:#48ce88}.diagnostics.error{border-color:#e58c8c}
+footer{flex:none;padding:10px 12px;background:#1b2431}button{border:1px solid #91b5d0;color:#fff;background:#284459;padding:10px 13px;border-radius:8px;font:inherit;cursor:pointer}
+</style>
+</head>
+<body>
+<div id="app">
+<header><h1>AR – kamera in tracking markerjev</h1></header>
+<main id="cameraStage" class="stage">
+  <video id="cameraSource" autoplay muted playsinline></video>
+  <canvas id="cameraCanvas" aria-label="AR kamera in koordinatne osi markerjev"></canvas>
+  <div id="centerMessage">Začenjam kamero …</div>
+  <section class="diagnostics" id="diagnostics" role="status" aria-live="polite">
+    <strong id="result">Začenjam …</strong>
+    <div id="cameraState">Kamera: čakam</div>
+    <div id="detectorState">Detektor: čakam</div>
+    <div id="idState">Videni markerji: —</div>
+    <div id="hint">Pokaži ARToolKit 3×3 marker pred kamero.</div>
+  </section>
+</main>
+<footer><button id="restartButton" type="button">Ponovno zaženi kamero</button></footer>
+</div>
+<script>
+(() => {
+  'use strict';
+  // ====== NASTAVITVE, KI JIH LAHKO SODELAVKA SPREMENI ======
+  // Širina markerja v mm je ključna za pravilno fizično merilo poze.
+  const MARKER_WIDTHS_MM = {5:35, 6:40};
+  const DEFAULT_MARKER_WIDTH_MM = 40; // za ostale ARToolKit 3×3 ID-je
+  const AXIS_LENGTH_MM = 25; // dolžina testnih osi v mm
+  // =========================================================
+
+  const stage=document.getElementById('cameraStage');
+  const video=document.getElementById('cameraSource');
+  const canvas=document.getElementById('cameraCanvas');
+  const ctx=canvas.getContext('2d');
+  const detectCanvas=document.createElement('canvas');
+  const detectCtx=detectCanvas.getContext('2d',{willReadFrequently:true});
+  const centerMessage=document.getElementById('centerMessage');
+  const diagnostics=document.getElementById('diagnostics');
+  const resultEl=document.getElementById('result');
+  const cameraState=document.getElementById('cameraState');
+  const detectorState=document.getElementById('detectorState');
+  const idState=document.getElementById('idState');
+  const hint=document.getElementById('hint');
+
+  let stream=null,controller=null,cameraParam=null,frameId=0;
+  let width=0,height=0,cameraReady=false,detectorReady=false,detectorError=false;
+  let currentMarkers=[], markerPoses=[], projection=null;
+  let lastDetectionAt=0,lastUIAt=0,processedFrames=0,runId=0;
+  const mat12=new Float32Array(12),mat16=new Float32Array(16);
+
+  // Enako dimenzioniranje kot pri preizkušeni canvas osnovi.
+  function updateDimensions(){
+    const rect=stage.getBoundingClientRect();width=rect.width;height=rect.height;
+    const dpr=Math.min(window.devicePixelRatio||1,2);
+    const pixelWidth=Math.max(1,Math.round(width*dpr));
+    const pixelHeight=Math.max(1,Math.round(height*dpr));
+    if(canvas.width!==pixelWidth)canvas.width=pixelWidth;
+    if(canvas.height!==pixelHeight)canvas.height=pixelHeight;
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+  }
+  const resizeObserver=new ResizeObserver(updateDimensions);
+  resizeObserver.observe(stage);updateDimensions();
+
+  function mul4(m,v){return [
+    m[0]*v[0]+m[4]*v[1]+m[8]*v[2]+m[12]*v[3],
+    m[1]*v[0]+m[5]*v[1]+m[9]*v[2]+m[13]*v[3],
+    m[2]*v[0]+m[6]*v[1]+m[10]*v[2]+m[14]*v[3],
+    m[3]*v[0]+m[7]*v[1]+m[11]*v[2]+m[15]*v[3]
+  ];}
+  // Surove osi markerja: X in Y sta v ravnini markerja, Z je normalen nanj.
+  // Za lastno orientacijo fizikalnega poskusa se spreminja samo ta preslikava.
+  function project(pose,x,y,z,ox,oy,scale){
+    if(!pose||!projection)return null;
+    const cam=mul4(pose,[x,y,z,1]);
+    const clip=mul4(projection,cam);
+    if(!Number.isFinite(clip[3])||Math.abs(clip[3])<1e-7)return null;
+    const nx=clip[0]/clip[3],ny=clip[1]/clip[3];
+    if(!Number.isFinite(nx)||!Number.isFinite(ny))return null;
+    return {x:ox+(nx+1)*0.5*detectCanvas.width*scale,y:oy+(1-ny)*0.5*detectCanvas.height*scale};
+  }
+  function arrow(a,b,color){
+    if(!a||!b)return;
+    const dx=b.x-a.x,dy=b.y-a.y,d=Math.hypot(dx,dy);if(d<2)return;
+    const ux=dx/d,uy=dy/d,head=Math.min(11,Math.max(6,d*.2));
+    ctx.strokeStyle=color;ctx.fillStyle=color;ctx.lineWidth=3;ctx.lineCap='round';
+    ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();
+    ctx.beginPath();ctx.moveTo(b.x,b.y);
+    ctx.lineTo(b.x-ux*head-uy*head*.5,b.y-uy*head+ux*head*.5);
+    ctx.lineTo(b.x-ux*head+uy*head*.5,b.y-uy*head-ux*head*.5);
+    ctx.closePath();ctx.fill();
+  }
+  function drawAxes(pose,ox,oy,scale){
+    const o=project(pose,0,0,0,ox,oy,scale);if(!o)return;
+    arrow(o,project(pose,AXIS_LENGTH_MM,0,0,ox,oy,scale),'#ff4a4a');
+    arrow(o,project(pose,0,AXIS_LENGTH_MM,0,ox,oy,scale),'#47ef77');
+    arrow(o,project(pose,0,0,AXIS_LENGTH_MM,ox,oy,scale),'#489eff');
+    ctx.beginPath();ctx.arc(o.x,o.y,4,0,Math.PI*2);ctx.fillStyle='white';ctx.fill();
+  }
+  function drawOutline(marker,ox,oy,scale){
+    const vertices=marker.vertex;
+    if(!vertices||vertices.length<4)return;
+    const pts=Array.from(vertices).slice(0,4).map(v=>({x:Number(Array.isArray(v)?v[0]:v.x),y:Number(Array.isArray(v)?v[1]:v.y)}));
+    if(pts.some(p=>!Number.isFinite(p.x)||!Number.isFinite(p.y)))return;
+    ctx.strokeStyle='#40ff8e';ctx.lineWidth=3;ctx.beginPath();
+    pts.forEach((p,i)=>i?ctx.lineTo(ox+p.x*scale,oy+p.y*scale):ctx.moveTo(ox+p.x*scale,oy+p.y*scale));
+    ctx.closePath();ctx.stroke();
+    ctx.font='bold 17px system-ui';ctx.fillStyle='#40ff8e';ctx.fillText('ID '+marker.idMatrix,ox+pts[0].x*scale,Math.max(22,oy+pts[0].y*scale-8));
+  }
+  function showError(message){
+    detectorError=true;diagnostics.classList.remove('good');diagnostics.classList.add('error');
+    resultEl.textContent='Napaka';hint.textContent=message;
+    centerMessage.textContent='Napaka pri zagonu';centerMessage.hidden=false;
+    console.error(message);
+  }
+  function render(timestamp){
+    frameId=requestAnimationFrame(render);
+    ctx.fillStyle='#000';ctx.fillRect(0,0,width,height);
+    if(!cameraReady||video.readyState<HTMLMediaElement.HAVE_CURRENT_DATA||!width||!height)return;
+    const vw=video.videoWidth,vh=video.videoHeight;
+    // contain, brez crop/zooma; identična orientacija kamere in detektorja.
+    const displayScale=Math.min(width/vw,height/vh);
+    const viewWidth=vw*displayScale,viewHeight=vh*displayScale;
+    const ox=(width-viewWidth)/2,oy=(height-viewHeight)/2;
+    ctx.drawImage(video,ox,oy,viewWidth,viewHeight);
+    if(detectorReady&&timestamp-lastDetectionAt>=110){
+      lastDetectionAt=timestamp;
+      try{
+        detectCtx.drawImage(video,0,0,detectCanvas.width,detectCanvas.height);
+        currentMarkers=[];markerPoses=[];
+        controller.process(detectCanvas);
+        processedFrames++;
+        for(let i=0,count=controller.getMarkerNum();i<count;i++){
+          const marker=controller.getMarker(i);
+          const id=marker?.idMatrix;
+          if(!Number.isInteger(id)||id<0)continue;
+          const physicalWidth=MARKER_WIDTHS_MM[id]??DEFAULT_MARKER_WIDTH_MM;
+          controller.getTransMatSquare(i,physicalWidth,mat12);
+          controller.transMatToGLMat(mat12,mat16);
+          markerPoses.push({id,pose:new Float32Array(mat16)});
+        }
+      }catch(err){detectorReady=false;showError('Zaznavanje ni uspelo: '+err.message);}
+    }
+    const markerScale=viewWidth/detectCanvas.width;
+    for(const marker of currentMarkers)drawOutline(marker,ox,oy,markerScale);
+    for(const item of markerPoses)drawAxes(item.pose,ox,oy,markerScale);
+    if(!detectorError&&timestamp-lastUIAt>150){
+      lastUIAt=timestamp;
+      const ids=[...new Set(markerPoses.map(m=>m.id))];
+      const found=ids.length>0;
+      diagnostics.classList.toggle('good',found);
+      resultEl.textContent=!detectorReady?'Čakam detektor …':found?'✓ Marker zaznan':'Čakam na marker';
+      idState.textContent='Videni ID-ji: '+(found?ids.join(', '):'—');
+      detectorState.textContent=detectorReady?'Detektor: pripravljen · slik: '+processedFrames:'Detektor: inicializacija …';
+      hint.textContent=found?'Rdeča = X, zelena = Y, modra = Z (osi markerja).':'Pokaži ARToolKit barcode 3×3 marker v kamero.';
+      centerMessage.hidden=true;
+    }
+  }
+  function loadARToolkit(){
+    return new Promise((resolve,reject)=>{
+      if(window.ARController&&window.artoolkit&&typeof window.artoolkit.setup==='function')return resolve();
+      let done=false;
+      const timeout=setTimeout(()=>finish(new Error('Knjižnica ARToolKit se ni inicializirala.')),20000);
+      function finish(err){
+        if(done)return;done=true;clearTimeout(timeout);
+        window.removeEventListener('artoolkit-loaded',onReady);
+        if(err)reject(err);else resolve();
+      }
+      function onReady(){finish();}
+      window.addEventListener('artoolkit-loaded',onReady);
+      const script=document.createElement('script');
+      script.src='https://www.artoolkitx.org/jsartoolkit5/build/artoolkit.min.js';
+      script.async=true;
+      script.onerror=()=>finish(new Error('Knjižnice ARToolKit ni mogoče prenesti.'));
+      script.onload=()=>{if(window.ARController&&window.artoolkit&&typeof window.artoolkit.setup==='function')finish();};
+      document.head.appendChild(script);
+    });
+  }
+  function loadCameraParameters(){
+    return new Promise((resolve,reject)=>{
+      cameraParam=new ARCameraParam('https://www.artoolkitx.org/jsartoolkit5/examples/Data/camera_para.dat',
+        ()=>resolve(cameraParam),error=>reject(new Error('Kalibracije ni mogoče naložiti: '+error)));
+    });
+  }
+  function createDetector(param){
+    return new Promise((resolve,reject)=>{
+      try{
+        controller=new ARController(detectCanvas,param);
+        controller.onload=()=>{
+          try{
+            controller.setPatternDetectionMode(artoolkit.AR_MATRIX_CODE_DETECTION);
+            controller.setMatrixCodeType(artoolkit.AR_MATRIX_CODE_3x3);
+            controller.addEventListener('getMarker',event=>{
+              const marker=event?.data?.marker;
+              if(marker&&Number.isInteger(marker.idMatrix)&&marker.idMatrix>=0)currentMarkers.push(marker);
+            });
+            projection=new Float32Array(controller.getCameraMatrix());
+            detectorReady=true;resolve();
+          }catch(err){reject(err);}
+        };
+      }catch(err){reject(err);}
+    });
+  }
+  async function restart(){
+    const myRun=++runId;
+    cancelAnimationFrame(frameId);
+    if(stream)stream.getTracks().forEach(track=>track.stop());
+    stream=null;cameraReady=false;detectorReady=false;detectorError=false;
+    if(controller){try{controller.dispose();}catch(_){ }controller=null;}
+    if(cameraParam){try{cameraParam.dispose();}catch(_){ }cameraParam=null;}
+    projection=null;currentMarkers=[];markerPoses=[];processedFrames=0;lastDetectionAt=0;lastUIAt=0;
+    diagnostics.classList.remove('error','good');
+    resultEl.textContent='Zaganjam kamero …';cameraState.textContent='Kamera: čakam';
+    detectorState.textContent='Detektor: čakam';idState.textContent='Videni ID-ji: —';
+    centerMessage.hidden=false;centerMessage.textContent='Zaganjam kamero …';
+    try{
+      if(!navigator.mediaDevices?.getUserMedia)throw new Error('Kamera deluje samo prek HTTPS ali localhost.');
+      // NESPReMENJENO: kamera iz uspešno uporabljene verzije.
+      stream=await navigator.mediaDevices.getUserMedia({
+        audio:false,
+        video:{facingMode:{ideal:'environment'},width:{ideal:640},height:{ideal:480}}
+      });
+      if(myRun!==runId)return;
+      video.srcObject=stream;await video.play();
+      if(!video.videoWidth||!video.videoHeight)throw new Error('Brskalnik ni poslal slike iz kamere.');
+      cameraReady=true;
+      cameraState.textContent=`Kamera: deluje (${video.videoWidth} × ${video.videoHeight})`;
+      centerMessage.textContent='Nalaganje detektorja …';
+      const factor=Math.min(1,640/Math.max(video.videoWidth,video.videoHeight));
+      detectCanvas.width=Math.max(1,Math.round(video.videoWidth*factor));
+      detectCanvas.height=Math.max(1,Math.round(video.videoHeight*factor));
+      frameId=requestAnimationFrame(render);
+      await loadARToolkit();if(myRun!==runId)return;
+      detectorState.textContent='Detektor: nalagam kalibracijo …';
+      const param=await loadCameraParameters();if(myRun!==runId)return;
+      await createDetector(param);if(myRun!==runId)return;
+      detectorState.textContent='Detektor: pripravljen (barcode 3×3)';
+      centerMessage.hidden=true;
+    }catch(err){if(myRun!==runId)return;if(!cameraReady)cameraState.textContent='Kamera: ne deluje';showError(err.message||String(err));}
+  }
+  document.getElementById('restartButton').addEventListener('click',restart);
+  window.addEventListener('pagehide',()=>{
+    runId++;cancelAnimationFrame(frameId);resizeObserver.disconnect();
+    if(stream)stream.getTracks().forEach(track=>track.stop());
+    if(controller)controller.dispose();if(cameraParam)cameraParam.dispose();
+  });
+  restart();
+})();
+</script>
+</body>
+</html>
