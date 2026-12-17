@@ -38,8 +38,10 @@ footer{flex:none;padding:10px 12px;background:#1b2431}button{border:1px solid #9
 const MARKER_WIDTHS_MM = {5:35, 6:40, 8:50};
 const DEFAULT_MARKER_WIDTH_MM = 40;
 const AXIS_LENGTH_MM = 25;
-// Največ 30 zaznav na sekundo; slika in AR prikaz sta iz istega okvirja.
-const DETECTION_INTERVAL_MS = 33;
+// Zmerna hitrost zaznavanja; kamera se prikazuje neprekinjeno.
+const DETECTION_INTERVAL_MS = 65;
+const SMOOTH_MIN_ALPHA = 0.18;
+const SMOOTH_FAST_PX = 7;
 
 // Koncentricne elektrode - marker ID 8
 const INNER_RADIUS_MM = 10;
@@ -113,7 +115,8 @@ const FIELD_LINES_MM = [
   let width=0,height=0,cameraReady=false,detectorReady=false,detectorError=false;
   let currentMarkers=[], markerPoses=[], projection=null;
   let lastDetectionAt=-Infinity,processedFrames=0,runId=0;
-  let hasTrackedFrame=false, lastVideoTime=-1;
+  let lastVideoTime=-1, lastUIAt=-Infinity, lastStatus='';
+  let filteredCorners8=null;
   const mat12=new Float32Array(12),mat16=new Float32Array(16);
 
   // Enako dimenzioniranje kot pri preizkušeni canvas osnovi.
@@ -164,41 +167,61 @@ const FIELD_LINES_MM = [
     arrow(o,project(pose,0,0,AXIS_LENGTH_MM,ox,oy,scale),'#489eff');
     ctx.beginPath();ctx.arc(o.x,o.y,4,0,Math.PI*2);ctx.fillStyle='white';ctx.fill();
   }
-  // Homografija: projekcija geometrije v ravnini papirja.
-  // 3D poza določa orientacijo vogalov, ne velikosti ali perspektive kroga.
-  function createPlaneProjection(marker, pose, ox, oy, scale) {
-    if (!marker || !marker.vertex || marker.vertex.length < 4) return null;
-    const size = MARKER_WIDTHS_MM[marker.idMatrix] ?? DEFAULT_MARKER_WIDTH_MM;
-    const half = size / 2;
-    const vertices = Array.from(marker.vertex).slice(0, 4).map(v => ({
-      x: ox + Number(v[0] ?? v.x) * scale,
-      y: oy + Number(v[1] ?? v.y) * scale
-    }));
-    if (vertices.some(p => !Number.isFinite(p.x) || !Number.isFinite(p.y))) return null;
+  // Vogale najprej uredimo v koordinatni sistem markerja.
+  // Glajenje izvajamo enkrat na zaznano sliko, v pikslih detektorja.
+  function copyMarker(marker) {
+    const vertex = Array.from(marker.vertex || []).slice(0, 4)
+      .map(v => [Number(v[0] ?? v.x), Number(v[1] ?? v.y)]);
+    if (vertex.length !== 4 || vertex.some(v => !v.every(Number.isFinite))) return null;
+    return {idMatrix: marker.idMatrix, vertex};
+  }
 
-    // Referenčni vrstni red: zgoraj levo, zgoraj desno,
-    // spodaj desno, spodaj levo v koordinatnem sistemu markerja.
+  function orderCorners(marker, pose) {
+    const half = (MARKER_WIDTHS_MM[marker.idMatrix] ?? DEFAULT_MARKER_WIDTH_MM) / 2;
+    const vertices = marker.vertex.map(([x, y]) => ({x, y}));
     const reference = [[-half, half], [half, half], [half, -half], [-half, -half]]
-      .map(([x, y]) => project(pose, x, y, 0, ox, oy, scale));
+      .map(([x, y]) => project(pose, x, y, 0, 0, 1));
     if (reference.some(p => !p)) return null;
-
-    // Izberemo orientacijo dejanskih zaznanih vogalov. Upoštevamo
-    // vse ciklične premike in oba vrstna reda, tudi pri zasuku kamere.
-    let corners = null;
-    let bestError = Infinity;
+    let corners = null, bestError = Infinity;
     for (const step of [1, -1]) {
       for (let start = 0; start < 4; start++) {
         const candidate = Array.from({length: 4}, (_, i) =>
           vertices[(start + step * i + 4) % 4]);
         const error = candidate.reduce((sum, p, i) =>
           sum + (p.x - reference[i].x) ** 2 + (p.y - reference[i].y) ** 2, 0);
-        if (error < bestError) {
-          bestError = error;
-          corners = candidate;
-        }
+        if (error < bestError) { bestError = error; corners = candidate; }
       }
     }
-    if (!corners) return null;
+    return corners;
+  }
+
+  function smoothCorners(raw, previous) {
+    if (!previous) return raw.map(p => ({...p}));
+    const rms = Math.sqrt(raw.reduce((sum, p, i) =>
+      sum + (p.x - previous[i].x)**2 + (p.y - previous[i].y)**2, 0) / 4);
+    // Močno blažimo majhen šum; na večje premike reagiramo takoj.
+    const t = Math.max(0, Math.min(1, (rms - 1.25) / (SMOOTH_FAST_PX - 1.25)));
+    const alpha = SMOOTH_MIN_ALPHA + (1 - SMOOTH_MIN_ALPHA) * t;
+    return raw.map((p, i) => ({
+      x: previous[i].x + alpha * (p.x - previous[i].x),
+      y: previous[i].y + alpha * (p.y - previous[i].y)
+    }));
+  }
+
+  function stabilizeMarker8() {
+    const marker = currentMarkers.find(m => m.idMatrix === 8);
+    const item = markerPoses.find(m => m.id === 8);
+    const ordered = marker && item ? orderCorners(marker, item.pose) : null;
+    if (!ordered) { filteredCorners8 = null; return; }
+    filteredCorners8 = smoothCorners(ordered, filteredCorners8);
+    marker.vertex = filteredCorners8.map(p => [p.x, p.y]);
+  }
+
+  // Homografija ostane enaka; uporablja zglajene, urejene vogale.
+  function createPlaneProjection(marker, ox, oy, scale) {
+    if (!marker || !marker.vertex || marker.vertex.length !== 4) return null;
+    const size = MARKER_WIDTHS_MM[marker.idMatrix] ?? DEFAULT_MARKER_WIDTH_MM;
+    const corners = marker.vertex.map(([x, y]) => ({x: ox + x * scale, y: oy + y * scale}));
     const [a, b, c, d] = corners;
     const dx1 = b.x - c.x, dx2 = d.x - c.x;
     const dy1 = b.y - c.y, dy2 = d.y - c.y;
@@ -311,8 +334,7 @@ const FIELD_LINES_MM = [
     ctx.restore();
   }
 
-  function drawElectrodes(marker, pose, ox, oy, scale) {
-    const planeProject = createPlaneProjection(marker, pose, ox, oy, scale);
+  function drawElectrodes(planeProject) {
     if (!planeProject) return;
     if (SHOW_EQUIPOTENTIALS) drawEquipotentials(planeProject);
     drawElectricField(planeProject);
@@ -344,24 +366,24 @@ const FIELD_LINES_MM = [
     resultEl.textContent=!detectorReady?'Čakam detektor …':found?'✓ Marker zaznan':'Čakam na marker';
     idState.textContent='Videni ID-ji: '+(found?ids.join(', '):'—');
     detectorState.textContent=detectorReady?'Detektor: pripravljen · slik: '+processedFrames:'Detektor: inicializacija …';
-    hint.textContent=found?'Rdeča = X, zelena = Y, modra = Z (osi markerja).':'Pokaži ARToolKit barcode 3×3 marker v kamero.';
+    hint.textContent=found?(ids.includes(8)?'Rdeča = X, zelena = Y (ravnina markerja).':'Rdeča = X, zelena = Y, modra = Z (osi markerja).'):'Pokaži ARToolKit barcode 3×3 marker v kamero.';
     centerMessage.hidden=true;
   }
   function render(timestamp){
     frameId=requestAnimationFrame(render);
-    ctx.fillStyle='#000';ctx.fillRect(0,0,width,height);
     if(!cameraReady||video.readyState<HTMLMediaElement.HAVE_CURRENT_DATA||!width||!height)return;
     const vw=video.videoWidth,vh=video.videoHeight;
     if(!vw||!vh)return;
-    // Pred zagonom detektorja še vedno prikazujemo živo sliko kamere.
-    if(!detectorReady){
-      const s=Math.min(width/vw,height/vh);
-      ctx.drawImage(video,(width-vw*s)/2,(height-vh*s)/2,vw*s,vh*s);
-      return;
-    }
-    // Zaznavanje in prikaz uporabljata isti zamrznjeni okvir kamere.
-    // Med dvema zaznavama ne prikazujemo nove slike s starimi AR koordinatami.
-    if(!hasTrackedFrame||(timestamp-lastDetectionAt>=DETECTION_INTERVAL_MS&&video.currentTime!==lastVideoTime)){
+    const ds=Math.min(width/vw,height/vh);
+    const viewWidth=vw*ds,viewHeight=vh*ds;
+    const ox=(width-viewWidth)/2,oy=(height-viewHeight)/2;
+
+    // Živa slika kamere: nikoli ne zamrznemo celotnega prikaza.
+    ctx.fillStyle='#000';ctx.fillRect(0,0,width,height);
+    ctx.drawImage(video,ox,oy,viewWidth,viewHeight);
+    if(!detectorReady)return;
+
+    if(timestamp-lastDetectionAt>=DETECTION_INTERVAL_MS&&video.currentTime!==lastVideoTime){
       lastDetectionAt=timestamp;
       lastVideoTime=video.currentTime;
       try{
@@ -378,32 +400,40 @@ const FIELD_LINES_MM = [
           controller.transMatToGLMat(mat12,mat16);
           markerPoses.push({id,pose:new Float32Array(mat16)});
         }
-        hasTrackedFrame=true;
-        updateTrackingStatus();
+        stabilizeMarker8();
+        const status=markerPoses.map(m=>m.id).join(',');
+        if(status!==lastStatus||timestamp-lastUIAt>=250){
+          lastStatus=status;lastUIAt=timestamp;
+          updateTrackingStatus();
+        }
       }catch(err){
-        detectorReady=false;hasTrackedFrame=false;
-        currentMarkers=[];markerPoses=[];
+        detectorReady=false;currentMarkers=[];markerPoses=[];filteredCorners8=null;
         showError('Zaznavanje ni uspelo: '+err.message);
-        const s=Math.min(width/vw,height/vh);
-        ctx.drawImage(video,(width-vw*s)/2,(height-vh*s)/2,vw*s,vh*s);
         return;
       }
     }
-    if(!hasTrackedFrame)return;
-    const markerScale=Math.min(width/detectCanvas.width,height/detectCanvas.height);
-    const viewWidth=detectCanvas.width*markerScale,viewHeight=detectCanvas.height*markerScale;
-    const ox=(width-viewWidth)/2,oy=(height-viewHeight)/2;
-    // Isti okvir, ki ga je analiziral ARToolKit, brez časovnega zamika.
-    ctx.drawImage(detectCanvas,ox,oy,viewWidth,viewHeight);
-    for (const marker of currentMarkers) {
-      drawOutline(marker, ox, oy, markerScale);
+
+    // Ne rišemo starih koordinat, če kamera preneha pošiljati slike.
+    if(timestamp-lastDetectionAt>250){
+      currentMarkers=[];markerPoses=[];filteredCorners8=null;
+      if(lastStatus!==''){lastStatus='';updateTrackingStatus();}
+      return;
     }
+    const markerScale=viewWidth/detectCanvas.width;
+    for (const marker of currentMarkers) drawOutline(marker,ox,oy,markerScale);
     for (const item of markerPoses) {
-      drawAxes(item.pose, ox, oy, markerScale);
       if (item.id === 8) {
-        const marker = currentMarkers.find(m => m.idMatrix === item.id);
-        if (marker) drawElectrodes(marker, item.pose, ox, oy, markerScale);
-      }
+        const marker=currentMarkers.find(m=>m.idMatrix===8);
+        if (!marker || !filteredCorners8) continue;
+        const planeProject=createPlaneProjection(marker,ox,oy,markerScale);
+        if (!planeProject) continue;
+        drawElectrodes(planeProject);
+        // Osi X in Y uporabljata isto ravninsko projekcijo kot silnice.
+        const o=planeProject(0,0);
+        arrow(o,planeProject(AXIS_LENGTH_MM,0),'#ff4a4a');
+        arrow(o,planeProject(0,AXIS_LENGTH_MM),'#47ef77');
+        if(o){ctx.beginPath();ctx.arc(o.x,o.y,4,0,Math.PI*2);ctx.fillStyle='white';ctx.fill();}
+      } else drawAxes(item.pose,ox,oy,markerScale);
     }
   }
   function loadARToolkit(){
@@ -442,7 +472,10 @@ const FIELD_LINES_MM = [
             controller.setMatrixCodeType(artoolkit.AR_MATRIX_CODE_3x3);
             controller.addEventListener('getMarker',event=>{
               const marker=event?.data?.marker;
-              if(marker&&Number.isInteger(marker.idMatrix)&&marker.idMatrix>=0)currentMarkers.push(marker);
+              if(marker&&Number.isInteger(marker.idMatrix)&&marker.idMatrix>=0){
+                const snapshot=copyMarker(marker);
+                if(snapshot)currentMarkers.push(snapshot);
+              }
             });
             projection=new Float32Array(controller.getCameraMatrix());
             detectorReady=true;resolve();
@@ -459,7 +492,8 @@ const FIELD_LINES_MM = [
     if(controller){try{controller.dispose();}catch(_){ }controller=null;}
     if(cameraParam){try{cameraParam.dispose();}catch(_){ }cameraParam=null;}
     projection=null;currentMarkers=[];markerPoses=[];processedFrames=0;
-    lastDetectionAt=-Infinity;hasTrackedFrame=false;lastVideoTime=-1;
+    lastDetectionAt=-Infinity;lastVideoTime=-1;lastUIAt=-Infinity;lastStatus='';
+    filteredCorners8=null;
     diagnostics.classList.remove('error','good');
     resultEl.textContent='Zaganjam kamero …';cameraState.textContent='Kamera: čakam';
     detectorState.textContent='Detektor: čakam';idState.textContent='Videni ID-ji: —';
@@ -500,6 +534,3 @@ const FIELD_LINES_MM = [
 </script>
 </body>
 </html>
-
-
-
