@@ -40,8 +40,9 @@ const DEFAULT_MARKER_WIDTH_MM = 40;
 const AXIS_LENGTH_MM = 25;
 // Zmerna hitrost zaznavanja; kamera se prikazuje neprekinjeno.
 const DETECTION_INTERVAL_MS = 65;
-const SMOOTH_MIN_ALPHA = 0.18;
-const SMOOTH_FAST_PX = 7;
+// Splošni premik (lega, merilo, zasuk) sledi hitro, spremembo oblike
+// štirikotnika pa gladimo močneje. Pri izgubi le kratek pojemajoči prikaz.
+const MARKER_HOLD_MS = 240;
 
 // Koncentricne elektrode - marker ID 8
 const INNER_RADIUS_MM = 10;
@@ -116,7 +117,7 @@ const FIELD_LINES_MM = [
   let currentMarkers=[], markerPoses=[], projection=null;
   let lastDetectionAt=-Infinity,processedFrames=0,runId=0;
   let lastVideoTime=-1, lastUIAt=-Infinity, lastStatus='';
-  let filteredCorners8=null;
+  let filteredCorners8=null, lastSeen8=-Infinity, marker8Now=false;
   const mat12=new Float32Array(12),mat16=new Float32Array(16);
 
   // Enako dimenzioniranje kot pri preizkušeni canvas osnovi.
@@ -197,24 +198,54 @@ const FIELD_LINES_MM = [
 
   function smoothCorners(raw, previous) {
     if (!previous) return raw.map(p => ({...p}));
-    const rms = Math.sqrt(raw.reduce((sum, p, i) =>
-      sum + (p.x - previous[i].x)**2 + (p.y - previous[i].y)**2, 0) / 4);
-    // Močno blažimo majhen šum; na večje premike reagiramo takoj.
-    const t = Math.max(0, Math.min(1, (rms - 1.25) / (SMOOTH_FAST_PX - 1.25)));
-    const alpha = SMOOTH_MIN_ALPHA + (1 - SMOOTH_MIN_ALPHA) * t;
-    return raw.map((p, i) => ({
-      x: previous[i].x + alpha * (p.x - previous[i].x),
-      y: previous[i].y + alpha * (p.y - previous[i].y)
+    const mean = points => ({
+      x: points.reduce((v,p) => v+p.x,0)/4,
+      y: points.reduce((v,p) => v+p.y,0)/4
+    });
+    const from = mean(previous), to = mean(raw);
+    let dot=0, cross=0, norm=0;
+    for (let i=0;i<4;i++) {
+      const px=previous[i].x-from.x, py=previous[i].y-from.y;
+      const qx=raw[i].x-to.x, qy=raw[i].y-to.y;
+      dot+=px*qx+py*qy;
+      cross+=px*qy-py*qx;
+      norm+=px*px+py*py;
+    }
+    if (norm<1e-6) return raw.map(p=>({...p}));
+    const a=dot/norm, b=cross/norm;
+    // Najboljši podobnostni premik: translacija, rotacija, velikost.
+    // Ostane le deformacija zaradi perspektive ali šuma detektorja.
+    const fitted=previous.map(p=>({
+      x:to.x+a*(p.x-from.x)-b*(p.y-from.y),
+      y:to.y+b*(p.x-from.x)+a*(p.y-from.y)
+    }));
+    const rms=(p,q)=>Math.sqrt(p.reduce((v,t,i)=>
+      v+(t.x-q[i].x)**2+(t.y-q[i].y)**2,0)/4);
+    const motion=rms(fitted,previous), deformation=rms(raw,fitted);
+    const clamp=v=>Math.max(0,Math.min(1,v));
+    const motionAlpha=0.16+0.84*clamp((motion-0.8)/4.2);
+    const shapeAlpha=0.10+0.90*clamp((deformation-0.8)/5.2);
+    return raw.map((p,i)=>({
+      x:previous[i].x+motionAlpha*(fitted[i].x-previous[i].x)+shapeAlpha*(p.x-fitted[i].x),
+      y:previous[i].y+motionAlpha*(fitted[i].y-previous[i].y)+shapeAlpha*(p.y-fitted[i].y)
     }));
   }
 
-  function stabilizeMarker8() {
+  function stabilizeMarker8(timestamp) {
+    marker8Now=false;
     const marker = currentMarkers.find(m => m.idMatrix === 8);
     const item = markerPoses.find(m => m.id === 8);
     const ordered = marker && item ? orderCorners(marker, item.pose) : null;
-    if (!ordered) { filteredCorners8 = null; return; }
+    if (!ordered) {
+      if(timestamp-lastSeen8>=MARKER_HOLD_MS) filteredCorners8=null;
+      return;
+    }
+    // Po daljši prekinitvi ne povezujemo starih in novih koordinat.
+    if(timestamp-lastSeen8>=MARKER_HOLD_MS) filteredCorners8=null;
     filteredCorners8 = smoothCorners(ordered, filteredCorners8);
     marker.vertex = filteredCorners8.map(p => [p.x, p.y]);
+    lastSeen8=timestamp;
+    marker8Now=true;
   }
 
   // Homografija ostane enaka; uporablja zglajene, urejene vogale.
@@ -400,14 +431,14 @@ const FIELD_LINES_MM = [
           controller.transMatToGLMat(mat12,mat16);
           markerPoses.push({id,pose:new Float32Array(mat16)});
         }
-        stabilizeMarker8();
+        stabilizeMarker8(timestamp);
         const status=markerPoses.map(m=>m.id).join(',');
         if(status!==lastStatus||timestamp-lastUIAt>=250){
           lastStatus=status;lastUIAt=timestamp;
           updateTrackingStatus();
         }
       }catch(err){
-        detectorReady=false;currentMarkers=[];markerPoses=[];filteredCorners8=null;
+        detectorReady=false;currentMarkers=[];markerPoses=[];filteredCorners8=null;lastSeen8=-Infinity;marker8Now=false;
         showError('Zaznavanje ni uspelo: '+err.message);
         return;
       }
@@ -415,25 +446,33 @@ const FIELD_LINES_MM = [
 
     // Ne rišemo starih koordinat, če kamera preneha pošiljati slike.
     if(timestamp-lastDetectionAt>250){
-      currentMarkers=[];markerPoses=[];filteredCorners8=null;
+      currentMarkers=[];markerPoses=[];filteredCorners8=null;lastSeen8=-Infinity;marker8Now=false;
       if(lastStatus!==''){lastStatus='';updateTrackingStatus();}
       return;
     }
     const markerScale=viewWidth/detectCanvas.width;
     for (const marker of currentMarkers) drawOutline(marker,ox,oy,markerScale);
     for (const item of markerPoses) {
-      if (item.id === 8) {
-        const marker=currentMarkers.find(m=>m.idMatrix===8);
-        if (!marker || !filteredCorners8) continue;
+      if (item.id !== 8) drawAxes(item.pose,ox,oy,markerScale);
+    }
+    if (filteredCorners8) {
+      const age=timestamp-lastSeen8;
+      if (marker8Now || age<MARKER_HOLD_MS) {
+        const marker={idMatrix:8,vertex:filteredCorners8.map(p=>[p.x,p.y])};
         const planeProject=createPlaneProjection(marker,ox,oy,markerScale);
-        if (!planeProject) continue;
-        drawElectrodes(planeProject);
-        // Osi X in Y uporabljata isto ravninsko projekcijo kot silnice.
-        const o=planeProject(0,0);
-        arrow(o,planeProject(AXIS_LENGTH_MM,0),'#ff4a4a');
-        arrow(o,planeProject(0,AXIS_LENGTH_MM),'#47ef77');
-        if(o){ctx.beginPath();ctx.arc(o.x,o.y,4,0,Math.PI*2);ctx.fillStyle='white';ctx.fill();}
-      } else drawAxes(item.pose,ox,oy,markerScale);
+        if(planeProject){
+          ctx.save();
+          // Pri kratkem izpadu polje postopoma izgine. Diagnostika vedno
+          // pove dejansko stanje detektorja, ne zadržane projekcije.
+          if(!marker8Now) ctx.globalAlpha=Math.max(0,1-age/MARKER_HOLD_MS);
+          drawElectrodes(planeProject);
+          const o=planeProject(0,0);
+          arrow(o,planeProject(AXIS_LENGTH_MM,0),'#ff4a4a');
+          arrow(o,planeProject(0,AXIS_LENGTH_MM),'#47ef77');
+          if(o){ctx.beginPath();ctx.arc(o.x,o.y,4,0,Math.PI*2);ctx.fillStyle='white';ctx.fill();}
+          ctx.restore();
+        }
+      } else filteredCorners8=null;
     }
   }
   function loadARToolkit(){
@@ -493,7 +532,7 @@ const FIELD_LINES_MM = [
     if(cameraParam){try{cameraParam.dispose();}catch(_){ }cameraParam=null;}
     projection=null;currentMarkers=[];markerPoses=[];processedFrames=0;
     lastDetectionAt=-Infinity;lastVideoTime=-1;lastUIAt=-Infinity;lastStatus='';
-    filteredCorners8=null;
+    filteredCorners8=null;lastSeen8=-Infinity;marker8Now=false;
     diagnostics.classList.remove('error','good');
     resultEl.textContent='Zaganjam kamero …';cameraState.textContent='Kamera: čakam';
     detectorState.textContent='Detektor: čakam';idState.textContent='Videni ID-ji: —';
