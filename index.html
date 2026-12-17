@@ -42,7 +42,9 @@ const AXIS_LENGTH_MM = 25;
 const DETECTION_INTERVAL_MS = 50;
 // Splošni premik (lega, merilo, zasuk) sledi hitro, spremembo oblike
 // štirikotnika pa gladimo močneje. Pri izgubi le kratek pojemajoči prikaz.
-const MARKER_HOLD_MS = 240;
+const MARKER_HOLD_MS = 320;
+const MARKER_IMAGE_FALLBACK_MS = 450;
+const MARKER_MAX_UNCONFIRMED_MS = 600;
 
 // Koncentricne elektrode - marker ID 8
 const INNER_RADIUS_MM = 10;
@@ -120,6 +122,7 @@ const FIELD_LINES_MM = [
   let filteredCorners8=null, lastSeen8=-Infinity, marker8Now=false;
   let orientationDisagreements=0;
   let acceptedCorners8=null, pendingJump8=null;
+  let lastId8At=-Infinity, marker8Fallback=false;
   const mat12=new Float32Array(12),mat16=new Float32Array(16);
 
   // Enako dimenzioniranje kot pri preizkušeni canvas osnovi.
@@ -406,7 +409,7 @@ const FIELD_LINES_MM = [
       v+(t.x-q[i].x)**2+(t.y-q[i].y)**2,0)/4);
     const motion=rms(fitted,previous), deformation=rms(raw,fitted);
     const clamp=v=>Math.max(0,Math.min(1,v));
-    const motionAlpha=0.16+0.84*clamp((motion-0.8)/4.2);
+    const motionAlpha=0.25+0.75*clamp((motion-0.6)/3.4);
     const shapeAlpha=0.10+0.90*clamp((deformation-0.8)/5.2);
     return raw.map((p,i)=>({
       x:previous[i].x+motionAlpha*(fitted[i].x-previous[i].x)+shapeAlpha*(p.x-fitted[i].x),
@@ -414,8 +417,117 @@ const FIELD_LINES_MM = [
     }));
   }
 
+  // Kratkotrajno slikovno sledenje ID 8, če ARToolKit ne prebere kode.
+  // Geometrije ne ugibamo: preverimo kontrast notranjega belega polja
+  // in zunanjega črnega roba originalnega markerja. Sledimo le translaciji,
+  // zato je ta način dovoljen samo kratek čas po zadnji zanesljivi zaznavi.
+  function trackMarker8Image(previous,readPixels) {
+    if(!previous)return null;
+    const side=markerSide(previous);
+    if(!Number.isFinite(side)||side<28)return null;
+    const mapping=createPlaneProjection({idMatrix:8,vertex:previous.map(p=>[p.x,p.y])},0,0,1);
+    if(!mapping)return null;
+    const point=(u,v)=>mapping(50*(u-.5),50*(.5-v));
+    const internal=[],external=[],fine=[];
+    const pair=(list,u1,v1,u2,v2)=>list.push([point(u1,v1),point(u2,v2)]);
+    // Pozitivna razlika: svetla minus temna stran robu.
+    for(const v of [.34,.50,.66]){
+      pair(internal,.475,v,.36,v);
+      pair(internal,.69,v,.81,v);
+      pair(fine,.436,v,.398,v);
+      pair(fine,.735,v,.773,v);
+    }
+    for(const u of [.49,.58,.67]){
+      pair(internal,u,.31,u,.19);
+      pair(internal,u,.69,u,.81);
+      pair(fine,u,.269,u,.229);
+      pair(fine,u,.734,u,.774);
+    }
+    for(const t of [.20,.50,.80]){
+      pair(external,-.04,t,.055,t);
+      pair(external,1.04,t,.945,t);
+      pair(external,t,-.04,t,.055);
+      pair(external,t,1.04,t,.945);
+      pair(fine,-.018,t,.018,t);
+      pair(fine,1.018,t,.982,t);
+      pair(fine,t,-.018,t,.018);
+      pair(fine,t,1.018,t,.982);
+    }
+    const all=[...internal,...external,...fine].flat();
+    if(all.some(p=>!p))return null;
+    const radius=Math.round(Math.max(8,Math.min(18,side*.20)));
+    const left=Math.max(0,Math.floor(Math.min(...all.map(p=>p.x))-radius-2));
+    const top=Math.max(0,Math.floor(Math.min(...all.map(p=>p.y))-radius-2));
+    const right=Math.min(detectCanvas.width,Math.ceil(Math.max(...all.map(p=>p.x))+radius+3));
+    const bottom=Math.min(detectCanvas.height,Math.ceil(Math.max(...all.map(p=>p.y))+radius+3));
+    if(right<=left||bottom<=top)return null;
+    const image=readPixels(left,top,right-left,bottom-top);
+    if(!image)return null;
+    // Enkratna pretvorba majhnega območja v sivinsko sliko; brez kopiranja
+    // celotnega videa in brez dodatnega zagona ARToolKit.
+    const {width:w,height:h,data}=image;
+    const gray=new Uint8Array(w*h);
+    for(let i=0,k=0;i<gray.length;i++,k+=4)gray[i]=(77*data[k]+150*data[k+1]+29*data[k+2])>>8;
+    const sample=(p,dx,dy)=>{
+      const x=Math.round(p.x+dx)-left,y=Math.round(p.y+dy)-top;
+      return x<0||y<0||x>=w||y>=h?NaN:gray[y*w+x];
+    };
+    function contrast(pairs,dx,dy,threshold){
+      let sum=0,count=0,strong=0;
+      for(const [a,b] of pairs){
+        const diff=sample(a,dx,dy)-sample(b,dx,dy);
+        if(Number.isFinite(diff)){
+          sum+=Math.max(-80,Math.min(180,diff));
+          count++;
+          if(diff>=threshold)strong++;
+        }
+      }
+      return {mean:count?sum/count:0,count,strong};
+    }
+    function evaluate(dx,dy){
+      if(Math.abs(dx)>radius||Math.abs(dy)>radius)return null;
+      const inside=contrast(internal,dx,dy,28);
+      const outside=contrast(external,dx,dy,22);
+      // Če bleščanje prekrije vzorec, ne rišemo navidezne zaznave.
+      if(inside.count<10||inside.strong<8||inside.mean<38||
+         outside.count<8||outside.strong<6||outside.mean<22)return null;
+      const sharp=contrast(fine,dx,dy,18);
+      return {dx,dy,score:inside.mean*.30+outside.mean*.22+sharp.mean*.48-.12*Math.hypot(dx,dy)};
+    }
+    let best=null;
+    const consider=(dx,dy)=>{
+      const result=evaluate(dx,dy);
+      if(result&&(!best||result.score>best.score))best=result;
+    };
+    consider(0,0);
+    for(let dy=-radius;dy<=radius;dy+=3){
+      for(let dx=-radius;dx<=radius;dx+=3)consider(dx,dy);
+    }
+    if(!best)return null;
+    const bx=best.dx,by=best.dy;
+    for(let dy=by-2;dy<=by+2;dy++)for(let dx=bx-2;dx<=bx+2;dx++)consider(dx,dy);
+    // Če je več premikov skoraj enako dobrih, raje ostanemo pri prejšnji
+    // lokaciji. S tem preprečimo šum zaradi vzorčenja pikslov na robu.
+    const stationary=evaluate(0,0);
+    if(stationary&&best.score-stationary.score<3)best=stationary;
+    return previous.map(p=>({x:p.x+best.dx,y:p.y+best.dy}));
+  }
+
+  function tryMarker8Fallback(timestamp){
+    if(!acceptedCorners8||timestamp-lastId8At>MARKER_IMAGE_FALLBACK_MS)return false;
+    const tracked=trackMarker8Image(acceptedCorners8,(x,y,w,h)=>detectCtx.getImageData(x,y,w,h));
+    if(!tracked||!fieldFootprint(tracked))return false;
+    acceptedCorners8=tracked;
+    filteredCorners8=smoothCorners(tracked,filteredCorners8);
+    lastSeen8=timestamp;
+    marker8Fallback=true;
+    pendingJump8=null;
+    return true;
+  }
+
   function stabilizeMarker8(timestamp) {
     marker8Now=false;
+    marker8Fallback=false;
     const marker = currentMarkers.find(m => m.idMatrix === 8);
     const item = markerPoses.find(m => m.id === 8);
     // Po daljši prekinitvi orientacijo znova preberemo iz slike markerja.
@@ -430,15 +542,20 @@ const FIELD_LINES_MM = [
     if(!ordered){
       orientationDisagreements=0;
       pendingJump8=null;
+      tryMarker8Fallback(timestamp);
       return;
     }
     const guarded=guardJump(ordered.corners,acceptedCorners8,ordered.reset,timestamp);
-    if(!guarded)return;
+    if(!guarded){
+      tryMarker8Fallback(timestamp);
+      return;
+    }
     acceptedCorners8=guarded.corners;
     if(guarded.reset)orientationDisagreements=0;
     filteredCorners8 = smoothCorners(acceptedCorners8, guarded.reset?null:filteredCorners8);
     marker.vertex = filteredCorners8.map(p => [p.x, p.y]);
     lastSeen8=timestamp;
+    lastId8At=timestamp;
     marker8Now=true;
   }
 
@@ -592,7 +709,10 @@ const FIELD_LINES_MM = [
     idState.textContent='Videni ID-ji: '+(found?ids.join(', '):'—');
     detectorState.textContent=detectorReady?'Detektor: pripravljen · slik: '+processedFrames:'Detektor: inicializacija …';
     hint.textContent=found?(ids.includes(8)?'Rdeča = X, zelena = Y (ravnina markerja).':'Rdeča = X, zelena = Y, modra = Z (osi markerja).'):'Pokaži ARToolKit barcode 3×3 marker v kamero.';
-    if(ids.includes(8)&&!marker8Now) hint.textContent='ID 8 zaznan – čakam na zanesljivo orientacijo markerja.';
+    if(marker8Fallback){
+      if(!found) resultEl.textContent='Začasno slikovno sledenje';
+      hint.textContent='ID 8: kratek izpad – sledenje po sliki.';
+    }else if(ids.includes(8)&&!marker8Now) hint.textContent='ID 8 zaznan – čakam na zanesljivo orientacijo markerja.';
     centerMessage.hidden=true;
   }
   function render(timestamp){
@@ -627,13 +747,14 @@ const FIELD_LINES_MM = [
           markerPoses.push({id,pose:new Float32Array(mat16)});
         }
         stabilizeMarker8(timestamp);
-        const status=markerPoses.map(m=>m.id).join(',');
+        const status=markerPoses.map(m=>m.id).join(',')+(marker8Fallback?'|slika':'');
         if(status!==lastStatus||timestamp-lastUIAt>=250){
           lastStatus=status;lastUIAt=timestamp;
           updateTrackingStatus();
         }
       }catch(err){
         detectorReady=false;currentMarkers=[];markerPoses=[];filteredCorners8=null;lastSeen8=-Infinity;marker8Now=false;
+        marker8Fallback=false;lastId8At=-Infinity;
         showError('Zaznavanje ni uspelo: '+err.message);
         return;
       }
@@ -643,6 +764,7 @@ const FIELD_LINES_MM = [
     if(timestamp-lastDetectionAt>250){
       currentMarkers=[];markerPoses=[];filteredCorners8=null;lastSeen8=-Infinity;marker8Now=false;
       acceptedCorners8=null;pendingJump8=null;orientationDisagreements=0;
+      marker8Fallback=false;lastId8At=-Infinity;
       if(lastStatus!==''){lastStatus='';updateTrackingStatus();}
       return;
     }
@@ -653,14 +775,15 @@ const FIELD_LINES_MM = [
     }
     if (filteredCorners8) {
       const age=timestamp-lastSeen8;
-      if (marker8Now || age<MARKER_HOLD_MS) {
+      if (marker8Now || (age<MARKER_HOLD_MS&&timestamp-lastId8At<MARKER_MAX_UNCONFIRMED_MS)) {
         const marker={idMatrix:8,vertex:filteredCorners8.map(p=>[p.x,p.y])};
         const planeProject=createPlaneProjection(marker,ox,oy,markerScale);
         if(planeProject){
           ctx.save();
           // Pri kratkem izpadu polje postopoma izgine. Diagnostika vedno
           // pove dejansko stanje detektorja, ne zadržane projekcije.
-          if(!marker8Now) ctx.globalAlpha=Math.max(0,1-age/MARKER_HOLD_MS);
+          if(marker8Fallback) ctx.globalAlpha=0.88;
+          else if(!marker8Now) ctx.globalAlpha=Math.max(0,1-age/MARKER_HOLD_MS);
           drawElectrodes(planeProject);
           const o=planeProject(0,0);
           arrow(o,planeProject(AXIS_LENGTH_MM,0),'#ff4a4a');
@@ -668,7 +791,9 @@ const FIELD_LINES_MM = [
           if(o){ctx.beginPath();ctx.arc(o.x,o.y,4,0,Math.PI*2);ctx.fillStyle='white';ctx.fill();}
           ctx.restore();
         }
-      } else filteredCorners8=null;
+      } else {
+        filteredCorners8=null;acceptedCorners8=null;pendingJump8=null;marker8Fallback=false;
+      }
     }
   }
   function loadARToolkit(){
@@ -729,7 +854,7 @@ const FIELD_LINES_MM = [
     projection=null;currentMarkers=[];markerPoses=[];processedFrames=0;
     lastDetectionAt=-Infinity;lastVideoTime=-1;lastUIAt=-Infinity;lastStatus='';
     filteredCorners8=null;lastSeen8=-Infinity;marker8Now=false;orientationDisagreements=0;
-    acceptedCorners8=null;pendingJump8=null;
+    acceptedCorners8=null;pendingJump8=null;lastId8At=-Infinity;marker8Fallback=false;
     diagnostics.classList.remove('error','good');
     resultEl.textContent='Zaganjam kamero …';cameraState.textContent='Kamera: čakam';
     detectorState.textContent='Detektor: čakam';idState.textContent='Videni ID-ji: —';
