@@ -180,7 +180,7 @@ const FIELD_LINES_MM = [
     const half = (MARKER_WIDTHS_MM[marker.idMatrix] ?? DEFAULT_MARKER_WIDTH_MM) / 2;
     const vertices = marker.vertex.map(([x, y]) => ({x, y}));
     const reference = [[-half, half], [half, half], [half, -half], [-half, -half]]
-      .map(([x, y]) => project(pose, x, y, 0, 0, 1));
+      .map(([x, y]) => project(pose, x, y, 0, 0, 0, 1));
     if (reference.some(p => !p)) return null;
     let corners = null, bestError = Infinity;
     for (const step of [1, -1]) {
