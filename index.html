@@ -39,7 +39,7 @@ const MARKER_WIDTHS_MM = {5:35, 6:40, 8:50};
 const DEFAULT_MARKER_WIDTH_MM = 40;
 const AXIS_LENGTH_MM = 25;
 // Zmerna hitrost zaznavanja; kamera se prikazuje neprekinjeno.
-const DETECTION_INTERVAL_MS = 65;
+const DETECTION_INTERVAL_MS = 50;
 // Splošni premik (lega, merilo, zasuk) sledi hitro, spremembo oblike
 // štirikotnika pa gladimo močneje. Pri izgubi le kratek pojemajoči prikaz.
 const MARKER_HOLD_MS = 240;
@@ -118,6 +118,7 @@ const FIELD_LINES_MM = [
   let lastDetectionAt=-Infinity,processedFrames=0,runId=0;
   let lastVideoTime=-1, lastUIAt=-Infinity, lastStatus='';
   let filteredCorners8=null, lastSeen8=-Infinity, marker8Now=false;
+  let orientationDisagreements=0;
   const mat12=new Float32Array(12),mat16=new Float32Array(16);
 
   // Enako dimenzioniranje kot pri preizkušeni canvas osnovi.
@@ -177,23 +178,102 @@ const FIELD_LINES_MM = [
     return {idMatrix: marker.idMatrix, vertex};
   }
 
-  function orderCorners(marker, pose) {
-    const half = (MARKER_WIDTHS_MM[marker.idMatrix] ?? DEFAULT_MARKER_WIDTH_MM) / 2;
-    const vertices = marker.vertex.map(([x, y]) => ({x, y}));
-    const reference = [[-half, half], [half, half], [half, -half], [-half, -half]]
-      .map(([x, y]) => project(pose, x, y, 0, 0, 0, 1));
-    if (reference.some(p => !p)) return null;
-    let corners = null, bestError = Infinity;
-    for (const step of [1, -1]) {
-      for (let start = 0; start < 4; start++) {
-        const candidate = Array.from({length: 4}, (_, i) =>
-          vertices[(start + step * i + 4) % 4]);
-        const error = candidate.reduce((sum, p, i) =>
-          sum + (p.x - reference[i].x) ** 2 + (p.y - reference[i].y) ** 2, 0);
-        if (error < bestError) { bestError = error; corners = candidate; }
+  // Marker 8 ima nesimetrično belo polje, pomaknjeno v desno.
+  // ARToolKit lahko občasno vrne zasuk za 90 stopinj. Zato orientacijo
+  // določimo neposredno iz slike in preverimo kontinuiteto vogalov.
+  function marker8Candidates(marker) {
+    const points=marker.vertex.map(([x,y])=>({x,y}));
+    if(points.length!==4 || points.some(p=>!Number.isFinite(p.x)||!Number.isFinite(p.y))) return [];
+    const cx=points.reduce((sum,p)=>sum+p.x,0)/4;
+    const cy=points.reduce((sum,p)=>sum+p.y,0)/4;
+    points.sort((p,q)=>Math.atan2(p.y-cy,p.x-cx)-Math.atan2(q.y-cy,q.x-cx));
+    // V koordinatah slike je vrstni red TL, TR, BR, BL v smeri urinega kazalca.
+    // Razvrščanje po kotu pomeni, da ne dovolimo zrcaljenja.
+    return Array.from({length:4},(_,start)=>Array.from({length:4},(_,i)=>points[(start+i)%4]));
+  }
+
+  function orientationScores(candidates, readPixels) {
+    const pts=candidates[0];
+    const left=Math.max(0,Math.floor(Math.min(...pts.map(p=>p.x))));
+    const top=Math.max(0,Math.floor(Math.min(...pts.map(p=>p.y))));
+    const right=Math.min(detectCanvas.width,Math.ceil(Math.max(...pts.map(p=>p.x)))+1);
+    const bottom=Math.min(detectCanvas.height,Math.ceil(Math.max(...pts.map(p=>p.y)))+1);
+    if(right-left<6||bottom-top<6) return null;
+    const pixels=readPixels(left,top,right-left,bottom-top);
+    if(!pixels) return null;
+    const data=pixels.data, w=pixels.width, h=pixels.height;
+    const sample=(p)=>{
+      if(!p) return NaN;
+      const x=Math.round(p.x)-left,y=Math.round(p.y)-top;
+      if(x<0||y<0||x>=w||y>=h) return NaN;
+      const i=4*(y*w+x);
+      return 0.299*data[i]+0.587*data[i+1]+0.114*data[i+2];
+    };
+    return candidates.map(corners=>{
+      const mapping=createPlaneProjection({idMatrix:8,vertex:corners.map(p=>[p.x,p.y])},0,0,1);
+      if(!mapping) return -Infinity;
+      let total=0,count=0;
+      // Originalni 08.png: belo območje pri u=0.4...0.75,
+      // v=0.25...0.75. Merimo razliko med simetričnimi notranjimi točkami.
+      for(const v of [0.35,0.425,0.50,0.575,0.65]){
+        for(const u of [0.65,0.69]){
+          const bright=sample(mapping(50*(u-.5),50*(.5-v)));
+          const dark=sample(mapping(50*(.5-u),50*(.5-v)));
+          if(Number.isFinite(bright)&&Number.isFinite(dark)){total+=bright-dark;count++;}
+        }
       }
+      return count>=6?total/count:-Infinity;
+    });
+  }
+
+  function normalizedCorners(points){
+    const cx=points.reduce((sum,p)=>sum+p.x,0)/4;
+    const cy=points.reduce((sum,p)=>sum+p.y,0)/4;
+    const size=Math.sqrt(points.reduce((sum,p)=>sum+(p.x-cx)**2+(p.y-cy)**2,0)/4);
+    if(size<1e-6) return null;
+    return points.map(p=>({x:(p.x-cx)/size,y:(p.y-cy)/size}));
+  }
+
+  function closestOrientation(candidates, previous) {
+    if(!previous) return -1;
+    const p=normalizedCorners(previous);
+    if(!p)return -1;
+    const errors=candidates.map(candidate=>{
+      const q=normalizedCorners(candidate);
+      return q?q.reduce((sum,v,i)=>sum+(v.x-p[i].x)**2+(v.y-p[i].y)**2,0):Infinity;
+    });
+    let best=0;
+    for(let i=1;i<errors.length;i++) if(errors[i]<errors[best]) best=i;
+    return Number.isFinite(errors[best])?best:-1;
+  }
+
+  function orderMarker8(marker, previous, readPixels){
+    const candidates=marker8Candidates(marker);
+    if(!candidates.length) return null;
+    const scores=orientationScores(candidates,readPixels);
+    let visual=-1;
+    if(scores){
+      const ranked=scores.map((score,i)=>({score,i})).sort((a,b)=>b.score-a.score);
+      // Šibek ali dvoumen kontrast ni dovoljenje za nenaden zasuk.
+      if(ranked[0].score>=35 && ranked[0].score-ranked[1].score>=25) visual=ranked[0].i;
     }
-    return corners;
+    const temporal=closestOrientation(candidates,previous);
+    if(temporal<0){
+      orientationDisagreements=0;
+      return visual<0?null:{corners:candidates[visual],reset:true};
+    }
+    if(visual<0||visual===temporal){
+      orientationDisagreements=0;
+      return {corners:candidates[temporal],reset:false};
+    }
+    // Pri resničnem zelo hitrem zasuku se mora nova orientacija potrditi
+    // v treh zaporednih zaznavah. En sam nepravilen rezultat ne premakne polja.
+    orientationDisagreements++;
+    if(orientationDisagreements>=3){
+      orientationDisagreements=0;
+      return {corners:candidates[visual],reset:true};
+    }
+    return {corners:candidates[temporal],reset:false};
   }
 
   function smoothCorners(raw, previous) {
@@ -235,14 +315,18 @@ const FIELD_LINES_MM = [
     marker8Now=false;
     const marker = currentMarkers.find(m => m.idMatrix === 8);
     const item = markerPoses.find(m => m.id === 8);
-    const ordered = marker && item ? orderCorners(marker, item.pose) : null;
-    if (!ordered) {
-      if(timestamp-lastSeen8>=MARKER_HOLD_MS) filteredCorners8=null;
+    // Po daljši prekinitvi orientacijo znova preberemo iz slike markerja.
+    if(timestamp-lastSeen8>=MARKER_HOLD_MS){
+      filteredCorners8=null;
+      orientationDisagreements=0;
+    }
+    const ordered=marker&&item?orderMarker8(marker,filteredCorners8,
+      (x,y,w,h)=>detectCtx.getImageData(x,y,w,h)):null;
+    if(!ordered){
+      orientationDisagreements=0;
       return;
     }
-    // Po daljši prekinitvi ne povezujemo starih in novih koordinat.
-    if(timestamp-lastSeen8>=MARKER_HOLD_MS) filteredCorners8=null;
-    filteredCorners8 = smoothCorners(ordered, filteredCorners8);
+    filteredCorners8 = smoothCorners(ordered.corners, ordered.reset?null:filteredCorners8);
     marker.vertex = filteredCorners8.map(p => [p.x, p.y]);
     lastSeen8=timestamp;
     marker8Now=true;
@@ -398,6 +482,7 @@ const FIELD_LINES_MM = [
     idState.textContent='Videni ID-ji: '+(found?ids.join(', '):'—');
     detectorState.textContent=detectorReady?'Detektor: pripravljen · slik: '+processedFrames:'Detektor: inicializacija …';
     hint.textContent=found?(ids.includes(8)?'Rdeča = X, zelena = Y (ravnina markerja).':'Rdeča = X, zelena = Y, modra = Z (osi markerja).'):'Pokaži ARToolKit barcode 3×3 marker v kamero.';
+    if(ids.includes(8)&&!marker8Now) hint.textContent='ID 8 zaznan – čakam na zanesljivo orientacijo markerja.';
     centerMessage.hidden=true;
   }
   function render(timestamp){
@@ -532,7 +617,7 @@ const FIELD_LINES_MM = [
     if(cameraParam){try{cameraParam.dispose();}catch(_){ }cameraParam=null;}
     projection=null;currentMarkers=[];markerPoses=[];processedFrames=0;
     lastDetectionAt=-Infinity;lastVideoTime=-1;lastUIAt=-Infinity;lastStatus='';
-    filteredCorners8=null;lastSeen8=-Infinity;marker8Now=false;
+    filteredCorners8=null;lastSeen8=-Infinity;marker8Now=false;orientationDisagreements=0;
     diagnostics.classList.remove('error','good');
     resultEl.textContent='Zaganjam kamero …';cameraState.textContent='Kamera: čakam';
     detectorState.textContent='Detektor: čakam';idState.textContent='Videni ID-ji: —';
