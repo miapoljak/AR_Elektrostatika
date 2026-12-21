@@ -181,6 +181,9 @@ const EQUIPOTENTIALS_MM = [{"v":3000.0,"points":[[25.9718,0.0],[25.9362,1.3593],
   let orientationDisagreements=0;
   let acceptedCorners8=null, pendingJump8=null;
   let lastId8At=-Infinity, marker8Fallback=false;
+  // Majhen dodatni popravek registracije, izražen v pikslah polne slike detektorja.
+  // Brez spreminjanja fizikalnih polmerov ali zaznavanja markerja.
+  let metalRegistration={dx:0,dy:0,k:1},metalFitAt=-Infinity,metalGoodAt=-Infinity;
   const mat12=new Float32Array(12),mat16=new Float32Array(16);
 
   // Digitalna povečava samo prikaza: detektor nikoli ne dobi obrezane slike.
@@ -823,7 +826,137 @@ const EQUIPOTENTIALS_MM = [{"v":3000.0,"points":[[25.9718,0.0],[25.9362,1.3593],
       }
     };
   }
+  function resetMetalRegistration(){
+    metalRegistration={dx:0,dy:0,k:1};metalFitAt=-Infinity;metalGoodAt=-Infinity;
+  }
+
+  // Registracija po robovih kovinskih elektrod: model določa pričakovana mesta
+  // treh robov, slika pa samo majhen premik in enakomerno spremembo merila.
+  // Ocenjujemo kontrast na obeh straneh robov, po celotnem obodu.
+  function estimateMetalRegistration(project,readPixels,imageWidth,imageHeight){
+    const c=project(OFFSET_X_MM,OFFSET_Y_MM);
+    if(!c)return null;
+    const N=24, edges=[
+      {r:INNER_RADIUS_MM,sign:1,band:1.55,weight:.46},
+      {r:OUTER_RADIUS_MM,sign:-1,band:1.45,weight:.27},
+      {r:RING_OUTER_RADIUS_MM,sign:1,band:1.45,weight:.27}
+    ];
+    let radius=0,extentX=0,extentY=0;
+    for(const edge of edges){
+      edge.pairs=[];
+      for(let i=0;i<N;i++){
+        const a=2*Math.PI*i/N,ux=Math.cos(a),uy=Math.sin(a);
+        const point=r=>project(OFFSET_X_MM+r*ux,OFFSET_Y_MM+r*uy);
+        const low=point(edge.r-edge.band),high=point(edge.r+edge.band);
+        const mid=point(edge.r);
+        if(!low||!high||!mid)return null;
+        const pair=[low.x-c.x,low.y-c.y,high.x-c.x,high.y-c.y];
+        edge.pairs.push(pair);
+        extentX=Math.max(extentX,Math.abs(pair[0]),Math.abs(pair[2]));
+        extentY=Math.max(extentY,Math.abs(pair[1]),Math.abs(pair[3]));
+        if(edge.r===RING_OUTER_RADIUS_MM)radius+=Math.hypot(mid.x-c.x,mid.y-c.y)/N;
+      }
+    }
+    const pxPerMM=radius/RING_OUTER_RADIUS_MM;
+    if(!Number.isFinite(pxPerMM)||pxPerMM<.72)return null;
+    const limit=5.8*pxPerMM, minK=.88,maxK=1.12;
+    const x0=Math.floor(c.x-extentX*maxK-limit-2),y0=Math.floor(c.y-extentY*maxK-limit-2);
+    const x1=Math.ceil(c.x+extentX*maxK+limit+2),y1=Math.ceil(c.y+extentY*maxK+limit+2);
+    if(x0<0||y0<0||x1>=imageWidth||y1>=imageHeight)return null;
+    const W=x1-x0+1,H=y1-y0+1;
+    const pixels=readPixels(x0,y0,W,H).data;
+    if(!pixels||pixels.length!==W*H*4)return null;
+    const luma=new Float32Array(W*H);
+    for(let i=0,j=0;i<luma.length;i++,j+=4)
+      luma[i]=.299*pixels[j]+.587*pixels[j+1]+.114*pixels[j+2];
+    const sample=(x,y)=>{
+      const u=x-x0,v=y-y0,ix=Math.floor(u),iy=Math.floor(v);
+      if(ix<0||iy<0||ix>=W-1||iy>=H-1)return NaN;
+      const fx=u-ix,fy=v-iy,i=iy*W+ix;
+      return (1-fy)*(luma[i]*(1-fx)+luma[i+1]*fx)+fy*(luma[i+W]*(1-fx)+luma[i+W+1]*fx);
+    };
+    function evaluate(dx,dy,k){
+      if(Math.hypot(dx,dy)>limit||k<minK-1e-8||k>maxK+1e-8)return null;
+      const bx=c.x+dx,by=c.y+dy,stats=[];
+      let score=0;
+      for(const edge of edges){
+        let sum=0,positive=0;
+        const quadrants=[0,0,0,0];
+        for(let i=0;i<N;i++){
+          const [a,b,d,e]=edge.pairs[i];
+          const v=edge.sign*(sample(bx+k*d,by+k*e)-sample(bx+k*a,by+k*b));
+          if(!Number.isFinite(v))return null;
+          // Zmanjšaj vpliv bleščanja ali enega močnega roba.
+          sum+=Math.max(-24,Math.min(38,v));
+          if(v>4){positive++;quadrants[Math.floor(i/(N/4))]++;}
+        }
+        const mean=sum/N,coverage=positive/N;
+        stats.push({mean,coverage,quadrants:quadrants.filter(n=>n>=2).length});
+        score+=edge.weight*(mean+8*coverage);
+      }
+      score-=.75*Math.hypot(dx,dy)/limit+1.0*Math.abs(k-1)/.12;
+      return {dx,dy,k,score,stats};
+    }
+    const credible=v=>v&&v.stats[0].mean>=6&&v.stats[0].coverage>=.55&&v.stats[0].quadrants>=3&&
+      v.stats[1].mean>=4&&v.stats[1].coverage>=.50&&v.stats[1].quadrants>=3&&
+      v.stats[2].mean>=4&&v.stats[2].coverage>=.50&&v.stats[2].quadrants>=3;
+    const base=evaluate(0,0,1);
+    let best=credible(base)?base:null;
+    const consider=(dx,dy,k)=>{
+      const v=evaluate(dx,dy,k);
+      if(credible(v)&&(!best||v.score>best.score))best=v;
+    };
+    const step=2.0*pxPerMM;
+    for(let y=-2;y<=2;y++)for(let x=-2;x<=2;x++)
+      for(const k of [.90,.95,1,1.05,1.10])consider(x*step,y*step,k);
+    if(!best)return null;
+    const start=best,small=.7*pxPerMM;
+    for(let y=-2;y<=2;y++)for(let x=-2;x<=2;x++)
+      for(const delta of [-.025,0,.025])consider(start.dx+x*small,start.dy+y*small,start.k+delta);
+    // Če izboljšanje ni zanesljivo, ne popravljaj skoraj pravilne projekcije.
+    if(credible(base)&&best.score-base.score<1.6)return {dx:0,dy:0,k:1};
+    return {dx:best.dx,dy:best.dy,k:best.k};
+  }
+  function updateMetalRegistration(timestamp){
+    if(alignmentMode||!filteredCorners8){resetMetalRegistration();return;}
+    if(timestamp-metalFitAt<80)return;
+    metalFitAt=timestamp;
+    let target=null;
+    if(marker8Now){
+      try{
+        const marker={idMatrix:8,vertex:filteredCorners8.map(p=>[p.x,p.y])};
+        const raw=createPlaneProjection(marker,0,0,1);
+        if(raw){
+          const base=createElectrodeProjection(marker,0,0,1,raw,alignment);
+          target=estimateMetalRegistration(base.project,(x,y,w,h)=>detectCtx.getImageData(x,y,w,h),
+                                           detectCanvas.width,detectCanvas.height);
+        }
+      }catch(_){ /* Optična korekcija je izbirna, ne vpliva na detektor. */ }
+    }
+    if(target)metalGoodAt=timestamp;
+    else if(timestamp-metalGoodAt<400)return;
+    else target={dx:0,dy:0,k:1};
+    const alpha=timestamp-metalGoodAt<=80?.44:.20;
+    metalRegistration={
+      dx:metalRegistration.dx+(target.dx-metalRegistration.dx)*alpha,
+      dy:metalRegistration.dy+(target.dy-metalRegistration.dy)*alpha,
+      k:metalRegistration.k+(target.k-metalRegistration.k)*alpha
+    };
+  }
+  function applyMetalRegistration(base,reg,screenScale){
+    const c=base.project(OFFSET_X_MM,OFFSET_Y_MM);
+    if(!c)return base;
+    const dx=reg.dx*screenScale,dy=reg.dy*screenScale,k=reg.k;
+    return {
+      project(x,y){
+        const p=base.project(x,y);
+        return p?{x:c.x+dx+k*(p.x-c.x),y:c.y+dy+k*(p.y-c.y)}:null;
+      },
+      unproject:base.unproject?(x,y)=>base.unproject(c.x+(x-c.x-dx)/k,c.y+(y-c.y-dy)/k):null
+    };
+  }
   function saveAlignment(value){
+    resetMetalRegistration();
     alignment=value;
     selectedPoint=null;
     if(pointMode)updatePointPanel();
@@ -844,6 +977,7 @@ const EQUIPOTENTIALS_MM = [{"v":3000.0,"points":[[25.9718,0.0],[25.9362,1.3593],
   }
   function setAlignmentMode(enabled){
     alignmentMode=enabled;
+    resetMetalRegistration();
     alignmentDraft=null;alignmentUnproject=null;pointUnproject=null;
     alignmentPanel.hidden=!enabled;
     pointPanel.hidden=!pointMode||enabled;
@@ -1097,6 +1231,7 @@ const EQUIPOTENTIALS_MM = [{"v":3000.0,"points":[[25.9718,0.0],[25.9362,1.3593],
           markerPoses.push({id,pose:new Float32Array(mat16)});
         }
         stabilizeMarker8(timestamp);
+        updateMetalRegistration(timestamp);
         const status=markerPoses.map(m=>m.id).join(',')+(marker8Fallback?'|slika':'');
         if(status!==lastStatus||timestamp-lastUIAt>=250){
           lastStatus=status;lastUIAt=timestamp;
@@ -1115,6 +1250,7 @@ const EQUIPOTENTIALS_MM = [{"v":3000.0,"points":[[25.9718,0.0],[25.9362,1.3593],
       currentMarkers=[];markerPoses=[];filteredCorners8=null;lastSeen8=-Infinity;marker8Now=false;
       acceptedCorners8=null;pendingJump8=null;orientationDisagreements=0;
       marker8Fallback=false;lastId8At=-Infinity;
+      resetMetalRegistration();
       if(lastStatus!==''){lastStatus='';updateTrackingStatus();}
       return;
     }
@@ -1129,7 +1265,8 @@ const EQUIPOTENTIALS_MM = [{"v":3000.0,"points":[[25.9718,0.0],[25.9362,1.3593],
         const marker={idMatrix:8,vertex:filteredCorners8.map(p=>[p.x,p.y])};
         const planeProject=createPlaneProjection(marker,ox,oy,markerScale);
         if(planeProject){
-          const electrode=createElectrodeProjection(marker,ox,oy,markerScale,planeProject,alignmentDraft||alignment);
+          const baseElectrode=createElectrodeProjection(marker,ox,oy,markerScale,planeProject,alignmentDraft||alignment);
+          const electrode=alignmentMode?baseElectrode:applyMetalRegistration(baseElectrode,metalRegistration,markerScale);
           if((pointMode||alignmentMode)&&marker8Now){
             const rawUnproject=createPointUnproject(marker,ox,oy,markerScale);
             if(rawUnproject){
@@ -1152,6 +1289,7 @@ const EQUIPOTENTIALS_MM = [{"v":3000.0,"points":[[25.9718,0.0],[25.9362,1.3593],
         }
       } else {
         filteredCorners8=null;acceptedCorners8=null;pendingJump8=null;marker8Fallback=false;
+        resetMetalRegistration();
       }
     }
   }
