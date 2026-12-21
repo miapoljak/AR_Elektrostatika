@@ -718,6 +718,72 @@ const EQUIPOTENTIALS_MM = [{"v":3000.0,"points":[[25.9718,0.0],[25.9362,1.3593],
                 y:OFFSET_Y_MM+(p.y-correction.cy)/correction.scale}:null;
     };
   }
+  // Majhne napake oglišč skoraj kvadratnega markerja lahko povzročijo
+  // nenaravno elipso daleč od markerja. Popravek uporabimo samo pri risanju
+  // elektrod in pripadajočega polja; pri poševnem pogledu ohranimo perspektivo.
+  function createElectrodeProjection(marker,ox,oy,scale,raw,correction){
+    const rawInverse=createPointUnproject(marker,ox,oy,scale);
+    const fallback={project:calibratedProject(raw,correction),
+                    unproject:rawInverse?calibratedUnproject(rawInverse,correction):null};
+    const [a,b,c,d]=marker.vertex.map(([x,y])=>({x:ox+x*scale,y:oy+y*scale}));
+    const size=MARKER_WIDTHS_MM[marker.idMatrix]??DEFAULT_MARKER_WIDTH_MM;
+    const dx1=b.x-c.x,dx2=d.x-c.x,dy1=b.y-c.y,dy2=d.y-c.y;
+    const dx3=a.x-b.x+c.x-d.x,dy3=a.y-b.y+c.y-d.y;
+    const det=dx1*dy2-dx2*dy1;
+    if(!Number.isFinite(det)||Math.abs(det)<1e-6)return fallback;
+    const g=(dx3*dy2-dx2*dy3)/det,h=(dx1*dy3-dx3*dy1)/det;
+    const A=b.x-a.x+g*b.x,B=d.x-a.x+h*d.x;
+    const C=b.y-a.y+g*b.y,D=d.y-a.y+h*d.y;
+
+    function localMap(cx,cy,k){
+      const center=raw(cx,cy);
+      const w=1+g*(.5+cx/size)+h*(.5-cy/size);
+      if(!center||!Number.isFinite(w)||w<=1e-6)return null;
+      const f=k/(size*w),gx=g*f,gy=-h*f;
+      return {center,gx,gy,j11:A*f-center.x*gx,j12:-B*f-center.x*gy,
+                          j21:C*f-center.y*gx,j22:-D*f-center.y*gy};
+    }
+    const m=localMap(0,0,1);
+    const e=localMap(correction.cx,correction.cy,correction.scale);
+    if(!m||!e)return fallback;
+    const trace=m.j11*m.j11+m.j12*m.j12+m.j21*m.j21+m.j22*m.j22;
+    const md=m.j11*m.j22-m.j12*m.j21;
+    const maxEig=(trace+Math.sqrt(Math.max(0,trace*trace-4*md*md)))/2;
+    if(!(md<0)||!(maxEig>0))return fallback;
+    const ratio=maxEig/Math.abs(md);
+    // Razmerje singularnih vrednosti: do 1,06 krožna slika, nad 1,20
+    // izvirna homografija; vmes gladka interpolacija brez preklopa.
+    const t=Math.max(0,Math.min(1,(ratio-1.06)/.14));
+    const weight=1-t*t*(3-2*t);
+    if(!(weight>0))return fallback;
+
+    // Najbližja podobnost (os Y na zaslonu kaže navzdol).
+    const p=(e.j11-e.j22)/2,q=(e.j12+e.j21)/2;
+    const keep=1-weight;
+    const j11=keep*e.j11+weight*p,j12=keep*e.j12+weight*q;
+    const j21=keep*e.j21+weight*q,j22=keep*e.j22-weight*p;
+    const gx=keep*e.gx,gy=keep*e.gy;
+    const center=e.center;
+    if(!Number.isFinite(j11*j22-j12*j21)||Math.abs(j11*j22-j12*j21)<1e-9)return fallback;
+    return {
+      project(x,y){
+        const dx=x-OFFSET_X_MM,dy=y-OFFSET_Y_MM;
+        const w=1+gx*dx+gy*dy;
+        if(!Number.isFinite(w)||w<=1e-6)return null;
+        const px=center.x+(j11*dx+j12*dy)/w;
+        const py=center.y+(j21*dx+j22*dy)/w;
+        return Number.isFinite(px)&&Number.isFinite(py)?{x:px,y:py}:null;
+      },
+      unproject(px,py){
+        const sx=px-center.x,sy=py-center.y;
+        const aa=j11-sx*gx,bb=j12-sx*gy,cc=j21-sy*gx,dd=j22-sy*gy;
+        const determinant=aa*dd-bb*cc;
+        if(!Number.isFinite(determinant)||Math.abs(determinant)<1e-9)return null;
+        const dx=(sx*dd-bb*sy)/determinant,dy=(aa*sy-sx*cc)/determinant;
+        return Number.isFinite(dx)&&Number.isFinite(dy)?{x:OFFSET_X_MM+dx,y:OFFSET_Y_MM+dy}:null;
+      }
+    };
+  }
   function saveAlignment(value){
     alignment=value;
     selectedPoint=null;
@@ -809,10 +875,11 @@ const EQUIPOTENTIALS_MM = [{"v":3000.0,"points":[[25.9718,0.0],[25.9362,1.3593],
           alignmentStep('Izberi središče male kovinske elektrode.');return;
         }
         alignmentDraft={cx:p.x,cy:p.y,scale:alignment.scale};
+        alignmentUnproject=null; // Počakaj na inverzno projekcijo predogleda.
         alignmentStep();
       }else{
         const value={cx:alignmentDraft.cx,cy:alignmentDraft.cy,
-          scale:Math.hypot(p.x-alignmentDraft.cx,p.y-alignmentDraft.cy)/RING_OUTER_RADIUS_MM};
+          scale:alignmentDraft.scale*Math.hypot(p.x-OFFSET_X_MM,p.y-OFFSET_Y_MM)/RING_OUTER_RADIUS_MM};
         if(!validAlignment(value)){
           alignmentStep('Izberi zunanji rob kovinskega obroča, ne steklene posode.');return;
         }
@@ -1023,11 +1090,12 @@ const EQUIPOTENTIALS_MM = [{"v":3000.0,"points":[[25.9718,0.0],[25.9362,1.3593],
         const marker={idMatrix:8,vertex:filteredCorners8.map(p=>[p.x,p.y])};
         const planeProject=createPlaneProjection(marker,ox,oy,markerScale);
         if(planeProject){
+          const electrode=createElectrodeProjection(marker,ox,oy,markerScale,planeProject,alignmentDraft||alignment);
           if((pointMode||alignmentMode)&&marker8Now){
             const rawUnproject=createPointUnproject(marker,ox,oy,markerScale);
             if(rawUnproject){
-              alignmentUnproject=rawUnproject;
-              pointUnproject=calibratedUnproject(rawUnproject);
+              alignmentUnproject=alignmentDraft?electrode.unproject:rawUnproject;
+              pointUnproject=electrode.unproject;
               pointMapAt=timestamp;
             }
           }
@@ -1036,7 +1104,7 @@ const EQUIPOTENTIALS_MM = [{"v":3000.0,"points":[[25.9718,0.0],[25.9362,1.3593],
           // pove dejansko stanje detektorja, ne zadržane projekcije.
           if(marker8Fallback) ctx.globalAlpha=0.88;
           else if(!marker8Now) ctx.globalAlpha=Math.max(0,1-age/MARKER_HOLD_MS);
-          drawElectrodes(calibratedProject(planeProject,alignmentDraft||alignment));
+          drawElectrodes(electrode.project);
           const o=planeProject(0,0);
           arrow(o,planeProject(AXIS_LENGTH_MM,0),'#ff4a4a');
           arrow(o,planeProject(0,AXIS_LENGTH_MM),'#47ef77');
