@@ -30,6 +30,7 @@ button:focus-visible{outline:2px solid #fff;outline-offset:2px}
 #diagnosticDetails[hidden]{display:none}
 .footer-actions{display:flex;gap:6px;flex-wrap:wrap}
 .footer-actions button{flex:1;font-size:13px}
+#zoomButton[aria-pressed="true"]{background:#315c72;border-color:#81cfed;color:#fff}
 #alignmentPanel{background:#101a25;border:1px solid #81b6cb;border-radius:8px;padding:8px 10px;display:grid;gap:6px;font-size:13px}
 #alignmentPanel[hidden]{display:none}
 .alignment-actions{display:flex;gap:5px}
@@ -78,6 +79,7 @@ button:focus-visible{outline:2px solid #fff;outline-offset:2px}
     </div>
   </section>
   <div class="footer-actions">
+    <button id="zoomButton" type="button" aria-pressed="false" aria-label="Povečaj prikaz na 1,7-krat" title="Poveča samo prikaz; detektor še vedno vidi celotno sliko kamere.">Povečaj 1,7×</button>
     <button id="alignmentButton" type="button" aria-pressed="false">Poravnava</button>
     <button id="restartButton" type="button">Ponovno zaženi kamero</button>
   </div>
@@ -161,6 +163,7 @@ const EQUIPOTENTIALS_MM = [{"v":3000.0,"points":[[25.9718,0.0],[25.9362,1.3593],
   const pointValues=document.getElementById('pointValues');
   const pointNote=document.getElementById('pointNote');
   const alignmentButton=document.getElementById('alignmentButton');
+  const zoomButton=document.getElementById('zoomButton');
   const alignmentPanel=document.getElementById('alignmentPanel');
   const alignmentInstruction=document.getElementById('alignmentInstruction');
   const alignmentNote=document.getElementById('alignmentNote');
@@ -179,6 +182,42 @@ const EQUIPOTENTIALS_MM = [{"v":3000.0,"points":[[25.9718,0.0],[25.9362,1.3593],
   let acceptedCorners8=null, pendingJump8=null;
   let lastId8At=-Infinity, marker8Fallback=false;
   const mat12=new Float32Array(12),mat16=new Float32Array(16);
+
+  // Digitalna povečava samo prikaza: detektor nikoli ne dobi obrezane slike.
+  const DISPLAY_ZOOM=1.7;
+  let zoomed=false,zoomFocus={x:0.5,y:0.5};
+
+  function getZoomFocus(){
+    if(!filteredCorners8||!marker8Now||!detectCanvas.width||!detectCanvas.height)
+      return {x:0.5,y:0.5};
+    const marker={idMatrix:8,vertex:filteredCorners8.map(p=>[p.x,p.y])};
+    const project=createPlaneProjection(marker,0,0,1);
+    const correction=alignmentDraft||alignment;
+    const c=project&&project(correction.cx,correction.cy);
+    if(!c)return {x:0.5,y:0.5};
+    return {x:Math.max(0,Math.min(1,c.x/detectCanvas.width)),
+            y:Math.max(0,Math.min(1,c.y/detectCanvas.height))};
+  }
+  function displayGeometry(vw,vh,w,h,active,focus){
+    const ds=Math.min(w/vw,h/vh)*(active?DISPLAY_ZOOM:1);
+    const viewWidth=vw*ds,viewHeight=vh*ds;
+    function axisOffset(stageSize,imageSize,f){
+      if(!active||imageSize<=stageSize)return (stageSize-imageSize)/2;
+      return Math.max(stageSize-imageSize,Math.min(0,stageSize/2-imageSize*f));
+    }
+    return {viewWidth,viewHeight,
+      ox:axisOffset(w,viewWidth,focus.x),oy:axisOffset(h,viewHeight,focus.y)};
+  }
+  function setDisplayZoom(active){
+    zoomed=active;
+    if(active)zoomFocus=getZoomFocus();
+    zoomButton.textContent=active?'Pomanjšaj 1×':'Povečaj 1,7×';
+    zoomButton.setAttribute('aria-pressed',String(active));
+    zoomButton.setAttribute('aria-label',active?'Vrni prikaz na 1-krat':'Povečaj prikaz na 1,7-krat');
+    // Do naslednje izrisane slike ne uporabimo stare inverzne preslikave.
+    pointUnproject=null;alignmentUnproject=null;pointMapAt=-Infinity;
+  }
+  zoomButton.addEventListener('click',()=>setDisplayZoom(!zoomed));
 
   // Enako dimenzioniranje kot pri preizkušeni canvas osnovi.
   function updateDimensions(){
@@ -1031,9 +1070,9 @@ const EQUIPOTENTIALS_MM = [{"v":3000.0,"points":[[25.9718,0.0],[25.9362,1.3593],
     if(!cameraReady||video.readyState<HTMLMediaElement.HAVE_CURRENT_DATA||!width||!height)return;
     const vw=video.videoWidth,vh=video.videoHeight;
     if(!vw||!vh)return;
-    const ds=Math.min(width/vw,height/vh);
-    const viewWidth=vw*ds,viewHeight=vh*ds;
-    const ox=(width-viewWidth)/2,oy=(height-viewHeight)/2;
+    // Ista transformacija za video in vse AR elemente. Fokus ob vklopu
+    // ostane fiksen v koordinatah slike, zato povečava ne povzroči sledenja kadra.
+    const {viewWidth,viewHeight,ox,oy}=displayGeometry(vw,vh,width,height,zoomed,zoomFocus);
 
     // Živa slika kamere: nikoli ne zamrznemo celotnega prikaza.
     ctx.fillStyle='#000';ctx.fillRect(0,0,width,height);
@@ -1167,6 +1206,7 @@ const EQUIPOTENTIALS_MM = [{"v":3000.0,"points":[[25.9718,0.0],[25.9362,1.3593],
   async function restart(){
     const myRun=++runId;
     selectedPoint=null;pointUnproject=null;pointMapAt=-Infinity;
+    setDisplayZoom(false);
     setAlignmentMode(false);
     if(pointMode)updatePointPanel();
     cancelAnimationFrame(frameId);
