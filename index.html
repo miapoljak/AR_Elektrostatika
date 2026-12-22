@@ -1422,6 +1422,34 @@ const EQUIPOTENTIALS_MM = [{"v":3000.0,"points":[[25.9718,0.0],[25.9362,1.3593],
       }:null
     };
   }
+  // ID 10: lokalna korekcija prikaza za dejansko postavitev pod steklom.
+  // Ocenjena iz fotografij: trikotnik ostane na mestu, spodnji rob
+  // pravokotnika gre 4,5 mm navzgor, zgornji 7 mm navzgor.
+  // Enaka zvezna preslikava za celotno polje in inverz za Točko T.
+  // Fizikalne mere in numerični izračun ostanejo nespremenjeni.
+  function applyTriangleGlassCorrection(base){
+    const y0=-5, y1=10, y2=40, d1=4.5, d2=7;
+    const k1=1+d1/(y1-y0),k2=1+(d2-d1)/(y2-y1);
+    function forward(y){
+      if(y<=y0)return y;
+      if(y<=y1)return y0+(y-y0)*k1;
+      if(y<=y2)return y1+d1+(y-y1)*k2;
+      return y+d2;
+    }
+    function inverse(y){
+      if(y<=y0)return y;
+      if(y<=y1+d1)return y0+(y-y0)/k1;
+      if(y<=y2+d2)return y1+(y-y1-d1)/k2;
+      return y-d2;
+    }
+    return {
+      project(x,y){return base.project(x,OFFSET_Y_MM+forward(y-OFFSET_Y_MM));},
+      unproject:base.unproject?(x,y)=>{
+        const p=base.unproject(x,y);
+        return p?{x:p.x,y:OFFSET_Y_MM+inverse(p.y-OFFSET_Y_MM)}:null;
+      }:null
+    };
+  }
   function saveAlignment(value){
     resetMetalRegistration();resetPlateRegistration();
     if(activeExercise===10)alignment10=value;else if(activeExercise===9)alignment9=value;else alignment=value;
@@ -1873,7 +1901,7 @@ const EQUIPOTENTIALS_MM = [{"v":3000.0,"points":[[25.9718,0.0],[25.9362,1.3593],
         if(baseElectrode){
           const raw=baseElectrode.project;
           const aligned=applyPlateAlignment(baseElectrode,alignment10);
-          const electrode=aligned;
+          const electrode=alignmentMode||alignment10.manual?aligned:applyTriangleGlassCorrection(aligned);
           if((pointMode||alignmentMode)&&marker10Now&&baseElectrode.unproject){
             alignmentUnproject=baseElectrode.unproject;
             pointUnproject=electrode.unproject;pointMapAt=timestamp;
@@ -2048,3 +2076,6 @@ const EQUIPOTENTIALS_MM = [{"v":3000.0,"points":[[25.9718,0.0],[25.9362,1.3593],
 </script>
 </body>
 </html>
+
+
+
