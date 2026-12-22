@@ -1261,6 +1261,28 @@ const EQUIPOTENTIALS_MM = [{"v":3000.0,"points":[[25.9718,0.0],[25.9362,1.3593],
       }:null
     };
   }
+  // Majhna perspektivna korekcija ID 9, ocenjena iz fotografij obeh
+  // plošč. Uporablja se samo v samodejnem načinu, ne spreminja modela.
+  // V lokalnih koordinatah zgornja plošča postane nekoliko ožja od spodnje.
+  function applyPlateFinePerspective(base){
+    const dx=-.85,dy=-.96,sx=.955,sy=.954,g=.00042,h=-.0326;
+    return {
+      project(x,y){
+        const X=x-OFFSET_X_MM,Y=y-OFFSET_Y_MM,W=1+g*Y;
+        if(!Number.isFinite(W)||W<=1e-6)return null;
+        return base.project(OFFSET_X_MM+dx+(sx*X+h*Y)/W,
+                            OFFSET_Y_MM+dy+sy*Y/W);
+      },
+      unproject:base.unproject?(x,y)=>{
+        const p=base.unproject(x,y);if(!p)return null;
+        const u=p.x-OFFSET_X_MM-dx,v=p.y-OFFSET_Y_MM-dy;
+        const denom=sy-g*v;
+        if(!Number.isFinite(denom)||Math.abs(denom)<1e-8)return null;
+        const Y=v/denom,X=(u*(1+g*Y)-h*Y)/sx;
+        return Number.isFinite(X)&&Number.isFinite(Y)?{x:OFFSET_X_MM+X,y:OFFSET_Y_MM+Y}:null;
+      }:null
+    };
+  }
   function saveAlignment(value){
     resetMetalRegistration();resetPlateRegistration();
     if(activeExercise===9)alignment9=value;else alignment=value;
@@ -1655,7 +1677,7 @@ const EQUIPOTENTIALS_MM = [{"v":3000.0,"points":[[25.9718,0.0],[25.9362,1.3593],
         if(baseElectrode){
           const raw=baseElectrode.project;
           const aligned=applyPlateAlignment(baseElectrode,alignment9);
-          const electrode=alignmentMode||alignment9.manual?aligned:applyMetalRegistration(aligned,plateRegistration,markerScale);
+          const electrode=alignmentMode||alignment9.manual?aligned:applyPlateFinePerspective(applyMetalRegistration(aligned,plateRegistration,markerScale));
           if((pointMode||alignmentMode)&&marker9Now&&baseElectrode.unproject){
             alignmentUnproject=baseElectrode.unproject;
             pointUnproject=electrode.unproject;pointMapAt=timestamp;
