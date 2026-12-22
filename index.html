@@ -1428,7 +1428,7 @@ const EQUIPOTENTIALS_MM = [{"v":3000.0,"points":[[25.9718,0.0],[25.9362,1.3593],
   // Enaka zvezna preslikava za celotno polje in inverz za Točko T.
   // Fizikalne mere in numerični izračun ostanejo nespremenjeni.
   function applyTriangleGlassCorrection(base){
-    const y0=-5, y1=10, y2=40, d1=4.5, d2=7;
+    const y0=-5, y1=10, y2=40, d1=4.5, d2=4;
     const k1=1+d1/(y1-y0),k2=1+(d2-d1)/(y2-y1);
     function forward(y){
       if(y<=y0)return y;
